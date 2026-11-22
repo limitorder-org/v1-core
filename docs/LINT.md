@@ -1,42 +1,44 @@
 # OloBook lint triage
 
-`forge lint src`, forge 1.8.5 (51a52c5): 182 warnings, none of which calls for a code change.
+`forge lint src`, forge 1.8.5 (51a52c5): 201 warnings, none of which calls for a code change.
 Each is a pattern the code uses on purpose, a value with a bound the code enforces (and a test holds), or a false
 positive. This page says which, by rule and by function: line numbers move with every edit, so rerun the command
 after a change and read new warnings against these classes.
 
 | rule | count | verdict |
 | --- | ---: | --- |
-| unsafe-typecast | 103 | intentional or bounded: see below |
-| require-revert-in-loop | 38 | by design: invalid input in a parse, fill or settle loop reverts the call |
+| unsafe-typecast | 111 | intentional or bounded: see below |
+| require-revert-in-loop | 40 | by design: invalid input in a parse, fill or settle loop reverts the call |
 | reentrancy-events | 6 | an event after a token transfer, under the reentrancy lock |
-| reentrancy-events | 10 | false positive: no external call before the event |
+| reentrancy-events | 14 | false positive: no external call before the event |
 | reentrancy-events | 1 | by design: `Flash` logs a flash once its callback has returned and the credit is debited back |
 | reentrancy-no-eth | 1 | by design: a flash's debit, the repayment, follows its callback, which runs with the lock open on purpose |
+| reentrancy-no-eth | 1 | by design: a pay callback (CALLBACK) runs under the entry's lock; only the lock's release writes after it |
 | uninitialized-local | 10 | false positive: a cursor or counter from 0, 0 as the value meant, or a read only on the path that assigns |
 | divide-before-multiply | 3 | intended: a floor the code takes on purpose (whole units, quote mode's n1) |
 | divide-before-multiply | 1 | exact: a quotient and remainder split (quote mode's cap) |
-| calls-loop | 4 | bounded: a multicall's commit moves at most four tokens |
+| calls-loop | 7 | bounded: a multicall's commit moves at most four tokens |
 | calls-loop | 1 | by design: a multicall run's first PLACE or MODIFY in a proprietary market asks its policy, a static call, once a run |
-| incorrect-strict-equality | 1 | by design: a pull must deliver exactly the amount credited |
+| incorrect-strict-equality | 2 | by design: a pull, by transferFrom or by callback, must deliver exactly the amount credited |
 | missing-zero-check | 1 | by design: `transferOwnership(address(0))` withdraws a pending proposal |
 | missing-zero-check | 1 | false positive: the constructor's fee recipient is checked in `_setFeeRecipient`, the extension by its code |
 | missing-events-access-control | 1 | false positive: `setProprietaryListingAllowed` logs ProprietaryListerSet on the line after its write |
 
-## unsafe-typecast (103)
+## unsafe-typecast (111)
 
 | class | count | why it is safe |
 | --- | ---: | --- |
-| a field read from a packed word | 40 | the truncation is the field's width: the entries' params words (the settle flags `lockIf` reads and the entries check, a place's position, a cancel's, claim's and modify's position, a take's and a takeThenRest's mode, the rest's position and probes, `manageBatchSubs`'s flags and slot, `_newWalk`'s mode), a multicall op word (a PLACE's tick, side byte, amount and position, the position `multicall` compares with where the PLACE landed, a CANCEL's, CLAIM's or MODIFY's position, a MODIFY's new tick and amount, a DEPOSIT's or WITHDRAW's token id and 128-bit amount), C's fields (`MarketLib`: the token ids, the spacing, the fee, the maker share, the version, the id), the market key the Take and PoolWarmed events carry (C's top 48 bits, `uint48(c.marketKey())`) and the pool word's owner (`PoolLib.ownerOf`). An op's ticks are 4-byte fields that `makerTick` checks before use (MIN_MAKER_TICK .. MAX_TICK, on the spacing), and its amounts 14-byte fields, the OLO EVM contract's 112-bit input bound |
+| a field read from a packed word | 42 | the truncation is the field's width: the entries' params words (the settle flags `lockIf` reads and the entries check, a place's position, a cancel's, claim's, settlePositionToAddress's and modify's position, a take's and a takeThenRest's mode, the rest's position and probes, `manageBatchSubs`'s flags and slot and a batch release's slot, `_newWalk`'s mode), a multicall op word (a PLACE's tick, side byte, amount and position, the position `multicall` compares with where the PLACE landed, a CANCEL's, CLAIM's or MODIFY's position, a MODIFY's new tick and amount, a DEPOSIT's or WITHDRAW's token id and 128-bit amount), C's fields (`MarketLib`: the token ids, the spacing, the fee, the maker share, the version, the id), the market key the Take and PoolWarmed events carry (C's top 48 bits, `uint48(c.marketKey())`) and the pool word's owner (`PoolLib.ownerOf`). An op's ticks are 4-byte fields that `makerTick` checks before use (MIN_MAKER_TICK .. MAX_TICK, on the spacing), and its amounts 14-byte fields, the OLO EVM contract's 112-bit input bound |
 | a take list's fields | 8 | the list's layout, read from the calldata word by `bytes1` .. `bytes20` casts (its top bytes): a segment header's kind (1 byte) and length (2) in `_fillSegments`, a position entry's position (4) and tick (4) in `_fillList`, a group's maker (20), slot (2) and mask (1) and each named sub-order's tick (4) in `_fillBatches`. An entry's tick is only compared with the order's (`_worse`), so any 32-bit value is safe |
 | bytes written one at a time into an event's data | 8 | `_noteLanded` writes a 32-bit position into a PLACE op's bytes 21-24 as `uint8(landed >> 24)` .. `uint8(landed)`; `_closeSegment` writes a segment's 3-byte fills length the same way (a segment's list is at most 65,535 bytes and its fills under 80,000: `test_position_segment_longest`, `test_batch_segment_longest`), and `_fillBatches` a group's fills count (at most 4) |
-| an amount made signed, or a signed sum made unsigned | 28 | every such amount is far below 2^255 (the bounds below): the order operations' flows, `_batchFlows`' sums, a multicall PLACE's escrow, a DEPOSIT's or WITHDRAW's 128-bit amount, `_moveAccount`'s and `_settleFlow`'s `uint256(flow)` and `uint256(-flow)`, `_commit`'s and `_creditAfter`'s sums |
+| an amount made signed, or a signed sum made unsigned | 33 | every such amount is far below 2^255 (the bounds below): the order operations' flows, `_batchFlows`' sums, a multicall PLACE's escrow, a DEPOSIT's or WITHDRAW's 128-bit amount, `_moveAccount`'s, `_settleFlow`'s, `settlePositionToAddress`'s and `_releaseBatch`'s `uint256(flow)` and `uint256(-flow)`, `_commit`'s and `_creditAfter`'s sums |
 | a token id the registry bounds | 2 | `listMarketQuote` stores the two token ids in C's 32-bit fields; the registry caps ids at 2^32 - 1 (`TokenRegistryFull`, `test_token_registry_full`) |
+| an address read back from the word it was packed into | 1 | `_settleAny`'s `address(uint160(settle >> TAKE_TO))`: `takeAndPay` writes its `to`, an address, at bits 96-255 of its walk's mode word (`uint256(uint160(to)) << TAKE_TO`), so the top 160 bits are that address exactly |
 | a market id read back from its listing word | 1 | `marketIdGivenListingWord` returns the word `_list` wrote, `++marketCount` (a uint32), so below 2^32; a word no listing wrote reads 0 |
 | the grid's helpers for tests and callers | 5 | `PriceGrid.tickAt` and `tickAtOrBelow`, which the contract never calls: `int256(EXP_OFFSET)` and `int256(DECADES)` are 43 and 74; `tickAt`'s `uint256(exp10 + 43)` of an exponent below -43 wraps past 2^255, which `tickOf` refuses as off the grid (`test_tickOf_rejects_off_grid`), and `tickAtOrBelow`'s `uint256(d)` comes after it has returned MIN_TICK for d < 0 (`test_inverse_clamps`) |
 | a value its setter checks first, narrowed to its field | 11 | `uint16(makerBps)` in `setGlobalMakerShare` (its store and GlobalMakerShareSet) and `setPairMakerShare` (PairMakerShareSet), each after `makerBps > BPS` (MakerShareTooHigh); `uint24(feePpm)` in PairFeeFloorSet and in `_setGlobalFeeFloor` (its store and GlobalFeeFloorSet), each after the 1,000,000 bound; `uint32(marketId)` in `_marketOf` (the market's lookup, for `setMarketMakerShare` and `setMarketFee`) and twice in `_setVersion` (the registry slot and MarketConfigSet), after `_marketOf`'s `marketId > marketCount`, a `uint32` (`test_market_share_unknown_ids`); and `pairDefaultsOf`'s `uint24(floor)` and `uint16(share)`, fields of 24 and 14 bits. `test_bounds_are_checked_before_narrowing` holds every setter's check before its narrowing (values like 2^16 whose low bits would fit) |
 
-The 28 signed amounts and their bounds. An order's amount is units x 10^q base wei, units below 2^30 and q at most 25
+The 31 signed amounts and their bounds. An order's amount is units x 10^q base wei, units below 2^30 and q at most 25
 (`OloMath.toUnits`; the contract's inputs are below 2^112), so below 2^114; a price is mantissa x 10^(d - 43) quote wei
 a base wei, below 10^6 x 10^30 < 2^120 (`PriceGrid`); so an order's quote (an escrow, a refund, proceeds) is below
 2^234, and its fee, at most the quote (a listing caps feePpm at 1,000,000, and only a listed market has orders), below
@@ -53,9 +55,11 @@ the grid's top through the order and batch operations and check each flow exactl
   2^234.
 - `int256(uint256(uint128(...)))` in `_tokenOp`: a DEPOSIT's or WITHDRAW's amount is a 128-bit field.
 - `uint256(flow)` and `uint256(-flow)` in `_moveAccount` and `_settleFlow`, each after its sign test: one operation's
-  flow (the bounds above) or one of `_commit`'s sums (the next item).
-- `uint256(-makerFlow)`, `int256(fromCredit)`, `int256(need - fromCredit)`, `uint256(-wallet)` and
-  `uint256(entry.wallet)` in `_commit`, and `uint256(credit)` and `uint256(-credit)` in `_creditAfter`: sums of a
+  flow (the bounds above) or one of `_commit`'s sums (the next item). `uint256(quoteFlow)` and `uint256(baseFlow)` in
+  `settlePositionToAddress` and `_releaseBatch` (OloBookExt), each after `> 0`: a cancel's or a claim's flow, or a batch
+  cancel's or claim's (`_batchFlows`' sums), the bounds above.
+- `uint256(-makerFlow)`, `int256(fromCredit)`, `int256(need - fromCredit)`, `uint256(-wallet)` (twice: a pull by
+  `transferFrom` or, with CALLBACK, by the caller's callback) and `uint256(entry.wallet)` in `_commit`, and `uint256(credit)` and `uint256(-credit)` in `_creditAfter`: sums of a
   multicall's flows. The ledger adds them with checked arithmetic (the PLACE's escrow, `_ledgerFlows`, `_ledgerAdd`),
   so a sum past the int256 range reverts the call; `_commit`'s unchecked block adds the orders' net flow to the DEPOSIT
   and WITHDRAW sums and negates a negative one. The net flow of a token is below 2^235 per order the call touches (ops
@@ -64,7 +68,7 @@ the grid's top through the order and batch operations and check each flow exactl
   5,000 gas, so a sum would reach 2^254 only in a call of 2^19 orders, over 2 x 10^9 gas: no sum of two wraps, and no
   negation meets `type(int256).min`. `testFuzz_ledger_vs_reference` holds the ledger's netting to a reference.
 
-## reentrancy-events (16)
+## reentrancy-events (19)
 
 The 6 events emitted after a token transfer: `Deposit` (`_deposit`, after the pull), `Withdraw` (`_withdraw`, after the
 push), `Placed` (`place`, after the escrow's pull when its settle flags fund it from the wallet; `takeThenRest`, after
@@ -80,12 +84,13 @@ balance, order or market, and only the owner and the proposed owner can call the
 `test_reentrancy_matrix` hold this for every entry that checks the lock, and `test_native_payment_refused_or_reentered`
 for the native payment.
 
-The other 10 make no external call before the event: `MarketListed` (`listMarketQuote`, which takes the listing fee as
+The other 14 make no external call before the event: `MarketListed` (`listMarketQuote`, which takes the listing fee as
 `msg.value` and reads a token's code size but calls nothing), `ProprietaryMarketListed` (`listMarketQuoteProprietary`,
 the same, and the policy's code size, after the listing's own writes), `MarketConfigSet` (`_setVersion`, for
 `setMarketFee` and `setMarketMakerShare`), `PoolWarmed` (`_warmPool`), and the maker events, which come before the
 operation settles (`_settleFlows` follows them): `Claimed` and `Cancelled` (`cancel`), `Claimed` (`claim`), `Claimed`
-and `Modified` (`_modifyEntry`), and `BatchUpdated` (`_manageBatch`). The lint counts inline assembly as an external
+and `Modified` (`_modifyEntry`), `BatchUpdated` (`_manageBatch`, and `_releaseBatch` before its pushes to the recipient), and `settlePositionToAddress`'s `Claimed` and `Cancelled` (twice
+`Claimed`: a cancel's and a claim's), which come before its pushes to the recipient. The lint counts inline assembly as an external
 call, through internal and library calls, and each of these functions runs OloSlots' slot hashes, loads or stores first,
 which call no other contract. The admin events of `setGlobalMakerShare`, `setPairMakerShare`, `_setGlobalFeeFloor`
 (`setGlobalFeeFloor`'s and the OLO EVM contract's constructor's), `setPairFeeFloor`, `setCurrentListingFee` and
@@ -101,6 +106,16 @@ used after it but the token's id, the amount and the caller, which no callback c
 the callback's calls logged, and only once the flash is repaid. A flash checks the lock first, so no token's callback
 during another call's transfer can start one (`test_reentrancy_matrix`'s sixteenth entry); `IOloBookExt.flash` says
 what a flash lends and how it comes back.
+
+## CALLBACK: reentrancy-no-eth (1)
+
+`_pullPaid` calls the caller back (`IOloPayCallback.oloPayCallback`) inside an entry that holds the lock (`lock`, or
+`lockIf` on the settle bits that make it pull), so the callback can run none of the trading, funds, listing, warming or
+flash entries, nor the owner's setters (Locked: `test_callback_reverts_and_lock`, the reentrancy matrix's takeAndPay
+rows); the views and the ownership handover, which move no funds, stay callable, as inside any token transfer. The lint
+sees `_locked` written after the call: that is the lock's release at the entry's end. Nothing read before the call is
+used after it but the token, the amount and the balance before, which the callback cannot change but by paying in, and
+the check takes exactly the amount.
 
 ## divide-before-multiply (4)
 
@@ -131,7 +146,7 @@ pays or receives within its amount over the makers' whole grid and every fee.
 
 ## The others
 
-- **require-revert-in-loop (38).** Every check a loop can reach reverts the whole call. The multicall's op loop (22):
+- **require-revert-in-loop (40).** Every check a loop can reach reverts the whole call. The multicall's op loop (22):
   the stream's own checks (an op cut short or of an unknown code, a token id no listing registered, a market index past
   the header: BadOp), the market's version (a header K resolved when the stream switches to it, `_current`:
   UnknownMarket; a header C checked current at its first PLACE or MODIFY, `_checkCurrent`: MarketFrozen or
@@ -158,14 +173,17 @@ pays or receives within its amount over the makers' whole grid and every fee.
   otherwise is the value meant (nothing to settle, and the settlement word is then always rewritten); `fee` in
   `_modifyOp` is set only when the order has fills, so 0 otherwise is the value meant; the loops' cursors and counter
   (`cursor` in `_fillSegments`, `_fillList` and `_fillBatches`, `i` in `_fillBatches`) start at 0.
-- **calls-loop (5).** `_commit` pulls and pays per ledger entry (`_pull`'s two `balanceOf` calls, `SafeTransfer`'s
-  `transferFrom` and `transfer`), at most four tokens a multicall (TooManyTokens,
-  `test_multicall_ledger_holds_four_tokens`). A token whose transfer fails reverts the caller's own call only. And
+- **calls-loop (8).** `_commit` pulls and pays per ledger entry (`_pull`'s two `balanceOf` calls, `SafeTransfer`'s
+  `transferFrom` and `transfer`; with CALLBACK `_pullPaid`'s two `balanceOf` calls and the caller's
+  `oloPayCallback`), at most four tokens a multicall (TooManyTokens, `test_multicall_ledger_holds_four_tokens`). A
+  token whose transfer fails, or a callback that fails or pays other than the amount, reverts the caller's own call
+  only. And
   `_admit`'s static call to a proprietary market's policy, at a run's first PLACE or MODIFY in that market (once a
   run, `test_multicall_asks_once_a_run`): a policy that refuses or fails reverts the caller's own call; a static call
   changes no state.
-- **incorrect-strict-equality (1).** `_pull` requires the OLO EVM contract's balance to grow by exactly the amount it
-  credits: less is a fee-on-transfer token (`test_token_transfers_that_fail`) or a rebasing token's rounding, and more
+- **incorrect-strict-equality (2).** `_pull` and `_pullPaid` (the CALLBACK pull) require the OLO EVM contract's
+  balance to grow by exactly the amount it credits (`_pullPaid`: a payment short, over, or in another token is
+  FeeOnTransfer, `test_callback_must_pay_exactly`): less is a fee-on-transfer token (`test_token_transfers_that_fail`) or a rebasing token's rounding, and more
   is refused too (`test_a_token_that_delivers_more_than_asked_is_refused`). A token with transfer hooks could make a
   deposit revert by sending the contract tokens mid-pull; that costs the depositor a retry and gains the sender nothing.
 - **missing-events-access-control (1).** `setProprietaryListingAllowed` writes `canListProprietaryMarkets[lister]`,
@@ -175,16 +193,18 @@ pays or receives within its amount over the makers' whole grid and every fee.
 - **missing-zero-check (2).** `transferOwnership(address(0))` withdraws a pending proposal, as `IOwned2Step` says;
   ownership moves only when the proposed owner accepts, so it cannot be lost to a zero address. The constructor's
   addresses are checked where the lint does not follow: the fee recipient in `_setFeeRecipient` (zero or the OLO EVM
-  contract: BadAddress), the extension by its code (zero has none: BadAddress).
+  contract: BadAddress), the extension by its code (zero has none: BadAddress). `takeAndPay(k, list, params,
+  address(0))` credits the caller's account, as `IOloBook` says (`test_take_and_pay_to_the_account`); the lint no longer
+  flags it, as the recipient rides in the walk's mode word rather than in a state variable.
 
-## OloSentinel (`forge lint sentinel`, 2026-11-12)
+## OloSentinel (`forge lint sentinel`, 2026-11-22)
 
-The OLO EVM contract's owner (`sentinel/OloSentinel.sol`): 27 warnings, none of which calls for a code change.
+The OLO EVM contract's owner (`sentinel/OloSentinel.sol`): 25 warnings, none of which calls for a code change.
 
 | rule | count | verdict |
 | --- | ---: | --- |
 | require-revert-in-loop | 11 | by design: `schedule`, `execute` and `cancel` take a list, and one op or key that fails reverts the call whole, as `keyOf`'s decoding checks do inside it |
-| unsafe-typecast | 8 | bounded: `uint64(eta)` (eta is now plus a delay of at most 30 days), `uint64(block.timestamp)` twice (when an op was scheduled and when the stretch of ownership began: a time below 2^64), `bytes4(op)` and `bytes4(data)` (the selector, after `op.length >= 4`), a pair op's two `uint160` token words and a lister op's lister word (after `_requireBits(args, i, 160)`) |
+| unsafe-typecast | 6 | bounded: `uint64(eta)` (eta is now plus a delay of at most 30 days), `bytes4(op)` and `bytes4(data)` (the selector, after `op.length >= 4`), a pair op's two `uint160` token words and a lister op's lister word (after `_requireBits(args, i, 160)`) |
 | block-timestamp | 3 | by design: a timelock compares the time; a validator's leeway of seconds is nothing against a delay of a day or more |
 | missing-zero-check | 3 | by design: a guardian of zero is none (the constructor, `setGuardian`), and `transferAdmin(0)` withdraws a proposal |
 | calls-loop | 1 | by design: `execute` runs the admin's list, each op one call to the OLO EVM contract or to the sentinel itself |

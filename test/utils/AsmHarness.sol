@@ -7,7 +7,7 @@ import {MarketWord} from "../../src/interfaces/MarketWord.sol";
 import {OloSlots} from "../../src/OloTypes.sol";
 import {Brutalizer} from "./Brutalizer.sol";
 
-/// The OLO EVM contract with its two memory-writing assembly leaves (`_put`, `_trim`) and the take that uses them
+/// The OLO EVM contract with its two memory-writing assembly leaves (`_put`, `_trim`) and the takes that use them
 /// reachable from tests. Each `h_` wrapper runs the internal function after `_arm` when `brutal` is set, `_checkMemory`
 /// after it, and returns what the function wrote. The harness lists nothing: the words, accounts and tokens a wrapper
 /// needs are set by hand (`setWord`, `setAccount`, `setToken`).
@@ -104,6 +104,24 @@ contract AsmHarness is OloBook, Brutalizer {
         Armed memory armed;
         if (brutal) armed = _arm(seed);
         (baseAmount, quoteAmount) = _take(walk, list);
+        if (brutal) _checkMemory(armed);
+    }
+
+    /// `takeAndPay`'s steps for the caller, as `h_take` runs `take`'s: `_newWalk`, the mode checked, `_takeFills`, the
+    /// walk marked TAKE_PAY with its recipient `to`, `_finishTake` (the settlement, the proceeds to `to`, the Take
+    /// event); the walk after and what `_finishTake` returned. The entry writes these steps out rather than call
+    /// `_take`, so they are copied here: OloAsmMemory runs the entry itself beside this wrapper on every case.
+    function h_takeAndPay(bool brutal, uint256 seed, MarketWord c, uint256 params, bytes calldata list, address to)
+        external
+        returns (Walk memory walk, uint256 baseAmount, uint256 quoteAmount)
+    {
+        walk = _newWalk(c, params);
+        Armed memory armed;
+        if (brutal) armed = _arm(seed);
+        if (walk.mode & ~(TAKE_SETTLE | TAKE_QUOTE | TAKE_FOK) != 0) revert BadFlags();
+        _takeFills(walk, list);
+        walk.mode |= TAKE_PAY | (uint256(uint160(to)) << TAKE_TO);
+        (baseAmount, quoteAmount) = _finishTake(walk, 0);
         if (brutal) _checkMemory(armed);
     }
 }

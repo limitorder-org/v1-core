@@ -52,11 +52,6 @@ abstract contract OloSentinelBase is OloBase {
         ops[1] = b;
     }
 
-    function _keys(bytes32 k) internal pure returns (bytes32[] memory keys) {
-        keys = new bytes32[](1);
-        keys[0] = k;
-    }
-
     /// The admin schedules `op`; its eta.
     function _schedule(bytes memory op) internal returns (uint256) {
         vm.prank(ADMIN);

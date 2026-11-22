@@ -21,6 +21,13 @@ contract OloSentinel is IOloSentinel {
     address public immutable override book;
     /// @inheritdoc IOloSentinel
     address public override admin;
+    /// The sentinel's stretch of ownership: one more each time it takes the OLO EVM contract over from another owner
+    /// (its own proposal of itself accepted begins none). An op of an earlier stretch is stale: it neither runs nor
+    /// holds its key, so an op runs only in the stretch of ownership it was scheduled in (`_live`). A count, not a
+    /// time: the contract can go to an address and back within one block, and that is a new stretch too
+    /// (a timestamp kept an op scheduled earlier in that second). Declared beside `admin`, in its
+    /// slot: `schedule`, `execute` and `cancel` read the admin first, so they read the stretch warm.
+    uint64 internal _stretch;
     /// @inheritdoc IOloSentinel
     address public override pendingAdmin;
     /// @inheritdoc IOloSentinel
@@ -28,17 +35,12 @@ contract OloSentinel is IOloSentinel {
     /// @inheritdoc IOloSentinel
     uint256 public override delay;
 
-    /// An op scheduled: the hash of its calldata, its eta (0: none) and when it was scheduled.
+    /// An op scheduled: the hash of its calldata, its eta (0: none) and the stretch of ownership it was scheduled in.
     struct Op {
         bytes32 opHash;
         uint64 eta;
-        uint64 scheduledAt;
+        uint64 stretch;
     }
-
-    /// When the sentinel's last stretch of ownership began: when it last took the OLO EVM contract over from another
-    /// owner (its own proposal of itself accepted begins none). An op scheduled before it is stale: it neither runs nor
-    /// holds its key, so an op runs only in the stretch of ownership it was scheduled in (`_live`).
-    uint64 internal _ownedSince;
 
     /// Each key's op, the last scheduled; deleted when it runs or is cancelled, overwritten once it has expired.
     mapping(bytes32 key => Op) internal _ops;
@@ -83,7 +85,7 @@ contract OloSentinel is IOloSentinel {
             if (_live(op)) revert KeyPending(key);
             op.opHash = keccak256(ops[i]);
             op.eta = uint64(eta);
-            op.scheduledAt = uint64(block.timestamp);
+            op.stretch = _stretch;
             emit Scheduled(key, eta, ops[i]);
         }
     }
@@ -96,8 +98,8 @@ contract OloSentinel is IOloSentinel {
             bytes32 key = keyOf(data);
             Op storage op = _ops[key];
             uint256 eta = op.eta;
-            // none, another op, or one scheduled before the sentinel's last stretch of ownership began
-            if (eta == 0 || op.opHash != keccak256(data) || op.scheduledAt < _ownedSince) revert NotScheduled(key);
+            // none, another op, or one of an earlier stretch of ownership
+            if (eta == 0 || op.opHash != keccak256(data) || op.stretch != _stretch) revert NotScheduled(key);
             if (block.timestamp < eta) revert NotReady(key, eta);
             if (block.timestamp > eta + GRACE) revert Expired(key, eta);
             delete _ops[key];
@@ -117,15 +119,19 @@ contract OloSentinel is IOloSentinel {
     }
 
     /// @inheritdoc IOloSentinel
-    function cancel(bytes32[] calldata keys) external {
+    function cancel(bytes[] calldata ops) external {
         bool byAdmin = msg.sender == admin;
         // the guardian, when there is one
         if (!byAdmin && (msg.sender != guardian || msg.sender == address(0))) revert NotCanceller();
-        for (uint256 i; i < keys.length; ++i) {
-            bytes32 key = keys[i];
+        for (uint256 i; i < ops.length; ++i) {
+            bytes calldata data = ops[i];
+            bytes32 key = keyOf(data);
             // a guardian change is the admin's to cancel alone: the guardian cannot hold its own replacement off
             if (!byAdmin && key == _globalKey(IOloSentinel.setGuardian.selector)) revert NotCanceller();
-            if (!_live(_ops[key])) revert NotScheduled(key);
+            Op storage op = _ops[key];
+            // this very op, as `execute` requires it: a cancel sent against an op that the admin has since cancelled
+            // and replaced under the same key finds another op there, and leaves it
+            if (!_live(op) || op.opHash != keccak256(data)) revert NotScheduled(key);
             delete _ops[key];
             emit Cancelled(key, msg.sender);
         }
@@ -137,7 +143,13 @@ contract OloSentinel is IOloSentinel {
         bool held = IOwned2Step(book).owner() == address(this);
         IOwned2Step(book).acceptOwnership();
         // taken over from another owner: a new stretch of ownership, every op scheduled before it stale
-        if (!held) _ownedSince = uint64(block.timestamp);
+        if (!held) {
+            unchecked {
+                // one a takeover; the OLO EVM contract leaves the sentinel only by a `transferOwnership` op, one a day
+                // at most (one op a key, a day's delay at least), so 2^64 is out of reach
+                ++_stretch;
+            }
+        }
     }
 
     /// @inheritdoc IOloSentinel
@@ -230,17 +242,17 @@ contract OloSentinel is IOloSentinel {
     /// @inheritdoc IOloSentinel
     function pending(bytes32 key) external view returns (bytes32 opHash, uint64 eta) {
         Op storage op = _ops[key];
-        if (op.scheduledAt < _ownedSince) return (0, 0); // stale
+        if (op.stretch != _stretch) return (0, 0); // stale
         return (op.opHash, op.eta);
     }
 
     // ----------------------------------------------------------------- internal
 
-    /// Whether `op` is scheduled, has not expired and is not stale (scheduled before the sentinel's last stretch of
-    /// ownership began): its key is taken.
+    /// Whether `op` is scheduled, has not expired and is not stale (of an earlier stretch of ownership): its key is
+    /// taken.
     function _live(Op storage op) internal view returns (bool) {
         uint256 eta = op.eta;
-        return eta != 0 && block.timestamp <= eta + GRACE && op.scheduledAt >= _ownedSince;
+        return eta != 0 && block.timestamp <= eta + GRACE && op.stretch == _stretch;
     }
 
     /// Whether `sel` is one of the sentinel's own settings, which an op runs on the sentinel.

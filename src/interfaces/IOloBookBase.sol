@@ -81,9 +81,9 @@ interface IOloBookBase {
     /// @notice Thrown when the caller does not own the order
     error NotOrderOwner();
 
-    /// @notice Thrown when an owner's balance would exceed 2^128 - 1 (a flash's credit included, and a flash of more than
-    /// 2^128 - 1), or the fee pot's 2^255 - 1, or a take's exact quote sum, aligned to the lowest decade low it reaches,
-    /// 2^235: Q x 10^(43 - low) >= 2^235. Makers rest at decade 4 or above, so a take worth less than about 5.52e31 quote
+    /// @notice Thrown when an account's balance would exceed 2^255 - 1 (an owner's or the fee pot's; a flash's credit
+    /// included, and a deposit or a flash of more than 2^255 - 1), or a take's exact quote sum, aligned to the lowest
+    /// decade low it reaches, 2^235: Q x 10^(43 - low) >= 2^235. Makers rest at decade 4 or above, so a take worth less than about 5.52e31 quote
     /// wei never reverts so. And when a quote-mode sell's budget A / (1 - f) (A x 10^6 at a fee of 100%) passes 2^126
     /// quote wei in its whole part, at the first order the walk reaches that is open, on the other side and within its
     /// entry's tick: a fee of 999,939 ppm or more
@@ -110,13 +110,13 @@ interface IOloBookBase {
     error SellBelowFee();
 
     /// @notice Thrown when a pull does not grow the contract's balance by exactly the amount pulled (a fee on transfer
-    /// delivers less)
+    /// delivers less; a pay callback, IOloPayCallback, paid other than the amount asked)
     error FeeOnTransfer();
 
     /// @notice Thrown when an address that must be set is zero or the OLO EVM contract itself (a withdrawal's
     /// recipient, the fee recipient: a transfer to the OLO EVM contract moves nothing and strands what it was to move),
     /// or when the extension given at construction has no code (a delegatecall to it would succeed with nothing), or a
-    /// flash's caller has none (there is nothing to call back)
+    /// flash's caller, or the caller of an entry that pulls with CALLBACK, has none (there is nothing to call back)
     error BadAddress();
 
     /// @notice Thrown when listing parameters are out of range (sigFigs, feePpm), a token has no code, or base is

@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 
 import {OloBookStorage} from "./OloBookStorage.sol";
 import {IERC20Minimal} from "../interfaces/IERC20Minimal.sol";
+import {IOloPayCallback} from "../interfaces/IOloPayCallback.sol";
 import {SafeTransfer} from "../libraries/SafeTransfer.sol";
 import {SettleFlags} from "../libraries/Flags.sol";
 import {MarketLib} from "../types/Market.sol";
@@ -19,9 +20,9 @@ using MarketLib for MarketWord;
 abstract contract OloBookAssets is OloBookStorage {
     // ------------------------------------------------------------------- money
 
-    /// @notice A token a listing registered, and an amount from 1 to 2^128 - 1: only listings add tokens, so deposits
-    /// cannot fill the token registry, and no owner's account holds more than 2^128 - 1 (an amount above it is refused
-    /// before the pull). The fee pot holds more (`_creditPot`).
+    /// @notice A token a listing registered, and an amount from 1 to 2^255 - 1: only listings add tokens, so deposits
+    /// cannot fill the token registry, and no account holds more than 2^255 - 1 (an amount above it is refused before
+    /// the pull, so the credit's add cannot overflow either).
     function _deposit(address token, uint256 amount) internal {
         uint256 id = tokenId[token];
         if (id == 0) revert UnknownToken();
@@ -47,7 +48,7 @@ abstract contract OloBookAssets is OloBookStorage {
     }
 
     /// @notice Adds `amount` to the caller's account `key` now (stored under the caller's own key, OloSlots.ownedKey):
-    /// the balance must stay within 2^128 - 1 (AmountOverflow), and the word is written with USED (nonzero at a zero
+    /// the balance must stay within 2^255 - 1 (AmountOverflow), and the word is written with USED (nonzero at a zero
     /// balance, so later credits rewrite it).
     function _credit(uint256 key, uint256 amount) internal {
         uint256 ownedKey = OloSlots.ownedKey(key, msg.sender);
@@ -57,13 +58,13 @@ abstract contract OloBookAssets is OloBookStorage {
     }
 
     /// @notice Takes `amount` from the caller's account `key` now: any amount above the balance is
-    /// InsufficientBalance, and USED stays (the amount is within the word's low 128 bits).
+    /// InsufficientBalance, and USED stays (the amount is within the word's low 255 bits).
     function _debit(uint256 key, uint256 amount) internal {
         uint256 ownedKey = OloSlots.ownedKey(key, msg.sender);
         uint256 acctWord = _accounts[ownedKey];
         if (AccountLib.amountOf(acctWord) < amount) revert InsufficientBalance();
         unchecked {
-            _accounts[ownedKey] = acctWord - amount; // amount <= the balance, the word's low 128 bits
+            _accounts[ownedKey] = acctWord - amount; // amount <= the balance, the word's low 255 bits
         }
     }
 
@@ -99,7 +100,8 @@ abstract contract OloBookAssets is OloBookStorage {
     }
 
     /// @notice Takes `amount` from the caller by the settle `flags`: AUTO from the account first and the rest from the
-    /// wallet, WALLET from the wallet, neither from the account (AUTO wins over WALLET).
+    /// wallet, WALLET from the wallet, neither from the account (AUTO wins over WALLET); with CALLBACK what comes from
+    /// the wallet is paid by the caller's callback (`_pullPaid`).
     function _fund(uint256 key, uint256 amount, uint256 flags) internal {
         if (flags & SettleFlags.AUTO != 0) {
             uint256 ownedKey = OloSlots.ownedKey(key, msg.sender);
@@ -107,33 +109,27 @@ abstract contract OloBookAssets is OloBookStorage {
             uint256 balance = AccountLib.amountOf(acctWord);
             if (balance >= amount) {
                 unchecked {
-                    _accounts[ownedKey] = acctWord - amount; // amount <= the balance, the word's low 128 bits
+                    _accounts[ownedKey] = acctWord - amount; // amount <= the balance, the word's low 255 bits
                 }
                 return;
             }
             if (balance != 0) {
                 unchecked {
-                    _accounts[ownedKey] = acctWord - balance; // the whole balance, the word's low 128 bits
+                    _accounts[ownedKey] = acctWord - balance; // the whole balance, the word's low 255 bits
                 }
             }
             unchecked {
                 amount -= balance; // balance < amount here
             }
+            if (flags & SettleFlags.CALLBACK != 0) return _pullPaid(tokenAddr[key], amount);
             return _pull(tokenAddr[key], msg.sender, amount);
         }
-        if (flags & SettleFlags.WALLET != 0) return _pull(tokenAddr[key], msg.sender, amount);
-        _debit(key, amount);
-    }
-
-    /// @notice The taker's side: `amountIn` from `keyIn` (or the wallet), `amountOut` to `keyOut` (or the wallet).
-    function _settle(uint8 settlement, uint256 keyIn, uint256 amountIn, uint256 keyOut, uint256 amountOut) internal {
-        if (settlement == 0) {
-            _debit(keyIn, amountIn);
-            _credit(keyOut, amountOut);
-            return;
+        // WALLET without CALLBACK first, in one test, as WALLET was tested before CALLBACK was
+        if (flags & (SettleFlags.WALLET | SettleFlags.CALLBACK) == SettleFlags.WALLET) {
+            return _pull(tokenAddr[key], msg.sender, amount);
         }
-        _pull(tokenAddr[keyIn], msg.sender, amountIn);
-        _push(tokenAddr[keyOut], msg.sender, amountOut);
+        if (flags & SettleFlags.WALLET != 0) return _pullPaid(tokenAddr[key], amount);
+        _debit(key, amount);
     }
 
     /// @notice Splits the fee a settle's fills earned at the share of the version they rest in, C's makerBps (C is the
@@ -151,16 +147,24 @@ abstract contract OloBookAssets is OloBookStorage {
         if (makerPart != fee) _creditPot(c.quoteId(), fee - makerPart);
     }
 
-    /// @notice The protocol's fee pot of a token: owner 0's account of it, holding up to 2^255 - 1 where an owner's
-    /// account holds 2^128 - 1, so a settle whose fee is more than an account could hold is not blocked
-    /// (one fill's fee can pass 10^38 at the grid's top; the pot's flows are unsigned, so the wider word is
-    /// safe). The maker's own proceeds past 2^128 - 1 settle through the
-    /// wallet.
+    /// @notice The protocol's fee pot of a token: owner 0's account of it, holding up to 2^255 - 1 as every account
+    /// does, so a settle's fee always has somewhere to go (one fill's fee can pass 10^38 at the
+    /// grid's top).
     function _creditPot(uint256 id, uint256 amount) internal {
         uint256 pot = OloSlots.potKey(id);
-        uint256 balance = AccountLib.potOf(_accounts[pot]) + amount;
-        if (balance >> 255 != 0) revert AmountOverflow(); // past 2^255 - 1: bit 255 is USED
+        uint256 balance = AccountLib.amountOf(_accounts[pot]) + amount;
+        if (balance > AccountLib.AMOUNT_MASK) revert AmountOverflow(); // past 2^255 - 1: bit 255 is USED
         _accounts[pot] = AccountLib.USED | balance;
+    }
+
+    /// @notice `amount` of `token` paid in by the caller's callback (IOloPayCallback), under the lock the entry holds:
+    /// the caller moves it, and the contract's balance must grow by exactly `amount` (FeeOnTransfer otherwise, as
+    /// `_pull`). A caller without code has nothing to call back (BadAddress, as `flash`'s).
+    function _pullPaid(address token, uint256 amount) internal {
+        if (msg.sender.code.length == 0) revert BadAddress();
+        uint256 before = IERC20Minimal(token).balanceOf(address(this));
+        IOloPayCallback(msg.sender).oloPayCallback(token, amount);
+        if (IERC20Minimal(token).balanceOf(address(this)) != before + amount) revert FeeOnTransfer();
     }
 
     /// @notice Transfers `amount` of `token` in from `from`, and refuses a delivery of anything but exactly `amount`
@@ -277,7 +281,10 @@ abstract contract OloBookAssets is OloBookStorage {
                 }
             }
             if (credit != 0) _moveAccount(key, credit);
-            if (wallet < 0) _pull(tokenAddr[key], msg.sender, uint256(-wallet));
+            if (wallet < 0) {
+                if (flags & SettleFlags.CALLBACK == 0) _pull(tokenAddr[key], msg.sender, uint256(-wallet));
+                else _pullPaid(tokenAddr[key], uint256(-wallet));
+            }
             entry.wallet = wallet;
         }
         for (uint256 i; i < n; ++i) {

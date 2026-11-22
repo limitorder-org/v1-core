@@ -7,6 +7,7 @@ import {OloOps} from "./OloOps.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {ReentrantToken} from "./utils/HostileTokens.sol";
 import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
+import {IOloBookRelease} from "../src/interfaces/IOloBookRelease.sol";
 import {MarketLib} from "../src/types/Market.sol";
 import {MarketWord} from "../src/interfaces/MarketWord.sol";
 import {PriceGrid} from "../src/libraries/PriceGrid.sol";
@@ -230,6 +231,7 @@ contract OloMoneyModelTest is OloBase {
         uint256[NV] vm; // a version's market
         uint256[NV] vc; // its C (its fee and maker share in the tag)
         uint256[NM] cur; // a market's current version
+        bool cb; // the step's call carries CALLBACK: its actors have no code, so its first wallet pull is BadAddress
     }
 
     /// A multicall's or a flagged operation's ledger, as OloBookAssets keeps it: per token touched, the orders' net
@@ -292,6 +294,7 @@ contract OloMoneyModelTest is OloBase {
     /// States and swaps them, so a step allocates none (a fresh State a step ran the memory past the gas limit).
     function _copyInto(State memory t, State memory s) internal pure {
         t.nv = s.nv;
+        t.cb = false;
         for (uint256 v; v < s.nv; ++v) {
             for (uint256 p; p < SCAN; ++p) {
                 t.word[v][p] = s.word[v][p];
@@ -377,7 +380,7 @@ contract OloMoneyModelTest is OloBase {
 
     // ------------------------------------------------------------------ money moves
 
-    /// OloBookAssets._moveAccount: a debit needs the balance, a credit stays within 2^128 - 1.
+    /// OloBookAssets._moveAccount: a debit needs the balance, a credit stays within 2^255 - 1.
     function _move(State memory s, uint256 a, uint256 k, int256 flow) internal pure returns (bytes4) {
         if (flow < 0) {
             uint256 amt = uint256(-flow);
@@ -385,7 +388,7 @@ contract OloMoneyModelTest is OloBase {
             s.acct[a][k] -= amt;
         } else if (flow > 0) {
             uint256 b = s.acct[a][k] + uint256(flow);
-            if (b > type(uint128).max) return IOloBookBase.AmountOverflow.selector;
+            if (b > (1 << 255) - 1) return IOloBookBase.AmountOverflow.selector;
             s.acct[a][k] = b;
         }
         return 0;
@@ -393,6 +396,7 @@ contract OloMoneyModelTest is OloBase {
 
     /// A pull from actor `a`'s wallet into the contract.
     function _pull(State memory s, uint256 a, uint256 k, uint256 amt) internal pure returns (bytes4) {
+        if (s.cb) return IOloBookBase.BadAddress.selector;
         if (s.wal[a][k] < amt) return SafeTransfer.TransferFailed.selector;
         s.wal[a][k] -= amt;
         s.wal[BOOK_H][k] += amt;
@@ -759,8 +763,7 @@ contract OloMoneyModelTest is OloBase {
         if (w.count == 0) {
             if (fok && amount > maxLeft) return IOloBookBase.FokNotFilled.selector;
             if (escrow == 0) return 0;
-            uint256 k = buy ? QT : bT;
-            return wallet ? _pull(s, a, k, escrow) : _move(s, a, k, -int256(escrow));
+            return _fundTake(s, p, a, buy ? QT : bT, escrow, mode);
         }
         uint256 quoteX = buy ? _divUp(w.sum, SCALE) : w.sum / SCALE;
         uint256 feeX = _divUp(w.sum * _fee(s, v), SCALE * 1e6); // the fee of the version the params' tag names
@@ -788,14 +791,32 @@ contract OloMoneyModelTest is OloBase {
         if (!_isCur(s, v)) p.note |= 1 << NOTE_OLD_FILL;
         (uint256 kIn, uint256 inAmt, uint256 kOut, uint256 outAmt) =
             buy ? (QT, qa + escrow, bT, w.filled) : (bT, w.filled + escrow, QT, qa);
-        if (wallet) {
-            err = _pull(s, a, kIn, inAmt);
-            if (err == 0) err = _push(s, a, kOut, outAmt);
-            return err;
+        err = _fundTake(s, p, a, kIn, inAmt, mode);
+        if (err != 0) return err;
+        return wallet ? _push(s, a, kOut, outAmt) : _move(s, a, kOut, int256(outAmt));
+    }
+
+    /// What a taker pays, by its mode (OloBookAssets._fund on the take's settle bits): AUTO from the account as far as
+    /// it reaches and the rest from the wallet, else WALLET from the wallet, else the account.
+    function _fundTake(State memory s, Plan memory p, uint256 a, uint256 k, uint256 amt, uint8 mode)
+        internal
+        pure
+        returns (bytes4)
+    {
+        if (mode & 0x04 != 0) {
+            uint256 bal = s.acct[a][k];
+            if (bal >= amt) {
+                s.acct[a][k] = bal - amt;
+                return 0;
+            }
+            s.acct[a][k] = 0;
+            p.note |= 1 << NOTE_AUTO_PULL;
+            return _pull(s, a, k, amt - bal);
         }
-        if (s.acct[a][kIn] < inAmt) return IOloBookBase.InsufficientBalance.selector;
-        s.acct[a][kIn] -= inAmt;
-        return _move(s, a, kOut, int256(outAmt));
+        if (mode & 0x01 != 0) return _pull(s, a, k, amt);
+        if (s.acct[a][k] < amt) return IOloBookBase.InsufficientBalance.selector;
+        s.acct[a][k] -= amt;
+        return 0;
     }
 
     // ------------------------------------------------------------------ the entries
@@ -825,7 +846,7 @@ contract OloMoneyModelTest is OloBase {
         }
         uint256 landed;
         uint256 escrow;
-        (err, landed, escrow) = _mPlace(s, v, a, bid, tick, amount, pos, flags & ~uint8(6));
+        (err, landed, escrow) = _mPlace(s, v, a, bid, tick, amount, pos, flags & ~uint8(0x0e));
         if (err != 0) return err;
         if (landed != pos) p.note |= 1 << NOTE_PROBED;
         uint256 k = bid ? QT : mBase[mi];
@@ -862,7 +883,7 @@ contract OloMoneyModelTest is OloBase {
         uint256 newAmount,
         uint8 flags
     ) internal view returns (bytes4 err) {
-        if (flags & ~uint8(6) != 0) return IOloBookBase.BadFlags.selector;
+        if (flags & ~uint8(0x0e) != 0) return IOloBookBase.BadFlags.selector;
         Ledger memory l;
         l.direct = flags == 0;
         if (op == OP_CANCEL) {
@@ -890,7 +911,7 @@ contract OloMoneyModelTest is OloBase {
         uint256 maxLeft,
         List memory l
     ) internal view returns (bytes4) {
-        if (mode & ~uint8(0x83) != 0) return IOloBookBase.BadFlags.selector;
+        if (mode & ~uint8(0x8f) != 0) return IOloBookBase.BadFlags.selector;
         if (amount == 0) return IOloBookBase.ZeroSize.selector;
         Walk memory w = _walk(s, v, buy, amount, mode & 2 != 0, l);
         if (w.refused) return IOloBookBase.AmountOverflow.selector;
@@ -914,7 +935,7 @@ contract OloMoneyModelTest is OloBase {
         uint32 pos,
         List memory l
     ) internal view returns (bytes4 err) {
-        if (mode & ~uint8(0x71) != 0) return IOloBookBase.BadFlags.selector;
+        if (mode & ~uint8(0x7d) != 0) return IOloBookBase.BadFlags.selector;
         if (amount == 0) return IOloBookBase.ZeroSize.selector;
         Walk memory w = _walk(s, v, buy, amount, false, l);
         uint256 rest = amount - w.filled;
@@ -1063,6 +1084,8 @@ contract OloMoneyModelTest is OloBase {
         uint32 pos = uint32((r >> 96) % NPOS);
         uint8 flags = _settleGen(r >> 104) | uint8(((r >> 108) % 16) << 4);
         if ((r >> 112) % 32 == 0) flags |= 1; // a bit that means nothing: BadFlags
+        if ((r >> 117) % 16 == 0) flags |= 0x08; // CALLBACK: an actor has no code to call back
+        t.cb = flags & 0x08 != 0;
         bool sentC = (r >> 120) % 32 == 0; // the current C, not K: UnknownMarket
         MarketWord c = _c(t, t.cur[mi]);
         p.sender = who[a];
@@ -1097,6 +1120,8 @@ contract OloMoneyModelTest is OloBase {
         uint256 a = (r >> 2) % NA;
         uint8 flags = _settleGen(r >> 4);
         if ((r >> 6) % 32 == 0) flags |= 1; // BadFlags
+        if ((r >> 11) % 16 == 0) flags |= 0x08; // CALLBACK
+        t.cb = flags & 0x08 != 0;
         uint32 pos = _owned(t, v, a, r >> 16, op == OP_CLAIM);
         if ((r >> 12) % 4 != 0) {
             (bool found, uint256 v2, uint32 pos2, uint256 a2) = _anyOrder(t, r >> 160, op == OP_CLAIM, false);
@@ -1133,7 +1158,10 @@ contract OloMoneyModelTest is OloBase {
         bool buy = (r >> 4) & 1 == 1;
         bool quoteMode = (r >> 5) % 3 == 0;
         uint8 mode = uint8((r >> 7) & 1) | (quoteMode ? 0x02 : 0) | ((r >> 8) % 4 == 0 ? 0x80 : 0);
-        if ((r >> 10) % 64 == 0) mode |= 0x04; // BadFlags
+        if ((r >> 10) % 4 == 0) mode |= 0x04; // AUTO
+        if ((r >> 12) % 16 == 0) mode |= 0x08; // CALLBACK
+        if ((r >> 14) % 64 == 0) mode |= 0x10; // a probe bit, takeThenRest's alone: BadFlags
+        t.cb = mode & 0x08 != 0;
         List memory l = _listGen(t, v, buy, uint256(keccak256(abi.encode(r, "list"))));
         uint256 amount = quoteMode ? _quoteAmountGen(mi, r >> 16) : _takeAmountGen(mi, r >> 16);
         if (!quoteMode && (r >> 140) % 3 == 0) amount = _nearOpen(t, v, buy, l, r >> 144);
@@ -1157,6 +1185,9 @@ contract OloMoneyModelTest is OloBase {
         bool buy = (r >> 4) & 1 == 1;
         uint8 mode = uint8((r >> 5) & 1) | uint8(((r >> 6) % 8) << 4);
         if ((r >> 9) % 32 == 0) mode |= 0x80; // fill-or-kill means nothing here: BadFlags
+        if ((r >> 10) % 4 == 0) mode |= 0x04; // AUTO
+        if ((r >> 12) % 16 == 0) mode |= 0x08; // CALLBACK
+        t.cb = mode & 0x08 != 0;
         List memory l = _listGen(t, v, buy, uint256(keccak256(abi.encode(r, "list"))));
         uint256 amount = _takeAmountGen(mi, r >> 16);
         if (amount == 1 << 100) amount = _amountGen(mi, r >> 24) * 3; // a rest of 2^100 is no order
@@ -1182,6 +1213,8 @@ contract OloMoneyModelTest is OloBase {
         uint256 a = r % NA;
         uint8 settle = _settleGen(r >> 2);
         if ((r >> 4) % 32 == 0) settle |= 1; // BadFlags
+        if ((r >> 5) % 16 == 0) settle |= 0x08; // CALLBACK
+        t.cb = settle & 0x08 != 0;
         uint256 nm = (r >> 9) % 3;
         uint256[2] memory vs = [_verOf(t, (r >> 11) % NM, r >> 200), _verOf(t, (r >> 13) % NM, r >> 220)];
         bool found;
@@ -1200,7 +1233,7 @@ contract OloMoneyModelTest is OloBase {
             MarketWord c = _c(t, vs[i]);
             data = bytes.concat(data, abi.encodePacked(MarketWord.unwrap(byKey[i] ? OloOps.key(c) : c)));
         }
-        bytes4 err = settle & ~uint8(6) != 0 ? IOloBookBase.BadFlags.selector : bytes4(0);
+        bytes4 err = settle & ~uint8(0x0e) != 0 ? IOloBookBase.BadFlags.selector : bytes4(0);
         Ledger memory l;
         uint256 n = 1 + (r >> 24) % 5;
         for (uint256 k; k < n; ++k) {
@@ -1344,10 +1377,10 @@ contract OloMoneyModelTest is OloBase {
         p.sender = who[a];
         if (kind == 0) {
             uint256 dep = 1 + (r >> 8) % (10 ** ((r >> 72) % 25));
-            if ((r >> 80) % 32 == 0) dep = (r >> 85) % 2 == 0 ? 0 : 1 << 128; // ZeroSize, AmountOverflow
+            if ((r >> 80) % 32 == 0) dep = (r >> 85) % 2 == 0 ? 0 : 1 << 255; // ZeroSize, AmountOverflow
             p.data = abi.encodeCall(book.deposit, (address(tok[k]), dep));
             if (dep == 0) p.err = IOloBookBase.ZeroSize.selector;
-            else if (dep > type(uint128).max) p.err = IOloBookBase.AmountOverflow.selector;
+            else if (dep > (1 << 255) - 1) p.err = IOloBookBase.AmountOverflow.selector;
             else if ((p.err = _pull(t, a, k, dep)) == 0) p.err = _move(t, a, k, int256(dep));
             return;
         }
@@ -1404,6 +1437,7 @@ contract OloMoneyModelTest is OloBase {
     /// One step planned on `t`, a copy of the model `s`; returns whether `t` is the model after it.
     function _step(State memory t, uint256 r) internal returns (bool applied) {
         Plan memory p;
+        t.cb = false;
         uint256 kind = r % KINDS;
         r >>= 8;
         if (kind <= 4) {
@@ -1748,6 +1782,23 @@ contract OloMoneyModelTest is OloBase {
         if (k == 12) return abi.encodeCall(book.collectFees, (address(quote)));
         if (k == 13) return abi.encodeCall(book.warmPool, (1, 0, 1));
         if (k == 14) return abi.encodeCall(book.listMarketQuote, (address(rt), address(base), 3000, _sigFigs(), 1, 0));
+        if (k == 15) {
+            return abi.encodeCall(
+                book.takeAndPay,
+                (
+                    OloOps.key(cr),
+                    OloOps.poolList(OloOps.poolEntry(1, T)),
+                    OloOps.tagW(cr, OloOps.takeW(true, 1, 0)),
+                    address(0x7777)
+                )
+            );
+        }
+        if (k == 17) {
+            return abi.encodeCall(
+                IOloBookRelease.settlePositionToAddress,
+                (OloOps.key(cr), OloOps.tagW(cr, OloOps.posW(1, 0)) | (1 << 40), address(0x7777))
+            );
+        }
         // a flash, by the token contract (it has code to call back): its first check is the lock
         return abi.encodeCall(book.flash, (address(quote), 1, ""));
     }
@@ -1797,19 +1848,60 @@ contract OloMoneyModelTest is OloBase {
             uint256 rid = book.tokenId(address(rt));
             vm.prank(rm);
             book.multicall(0, bytes.concat(abi.encodePacked(uint8(0)), OloOps.deposit(rid, 7)));
-        } else {
+        } else if (o == 13) {
             vm.prank(rm);
             book.claim(OloOps.key(cq), OloOps.tagW(cq, OloOps.posW(1, 0)));
             book.collectFees(address(rt));
+        } else if (o == 14) {
+            // takeAndPay from the account: the base (rt) bought pushed to another wallet
+            vm.prank(taker);
+            book.takeAndPay(
+                OloOps.key(cr),
+                OloOps.poolList(OloOps.poolEntry(1, T)),
+                OloOps.tagW(cr, OloOps.takeW(true, 5, 0)),
+                address(0x7777)
+            );
+        } else if (o == 16) {
+            // settlePositionToAddress: rm's part-filled ask in cr cancelled, its rt refund pushed to another wallet
+            vm.prank(rm);
+            IOloBookRelease(address(book))
+                .settlePositionToAddress(
+                    OloOps.key(cr), OloOps.tagW(cr, OloOps.posW(1, 0)) | (1 << 40), address(0x7777)
+                );
+        } else if (o == 17) {
+            // settlePositionToAddress with the batch bit: rm's batch ask in cr, posted from its account (no transfer),
+            // cancelled, its rt refund pushed to another wallet
+            vm.startPrank(rm);
+            _mb(cr, OloOps.ladderW(OloOps.POST, false, 9, 0, T, 2, 1, 1));
+            IOloBookRelease(address(book))
+                .settlePositionToAddress(
+                    OloOps.key(cr),
+                    OloOps.tagW(cr, OloOps.maskW(OloOps.CANCEL, 9, 0, 0x1)[0]) | (1 << 205),
+                    address(0x7777)
+                );
+            vm.stopPrank();
+        } else {
+            // a take with AUTO whose account holds no rt: the whole sell pulled from the wallet (rm's bid in cr at 3)
+            vm.prank(rm);
+            book.place(OloOps.key(cr), OloOps.placeW(true, T, 100, 3, 0));
+            address x = address(0x7778);
+            rt.mint(x, 1e9);
+            vm.prank(x);
+            rt.approve(address(book), type(uint256).max);
+            vm.prank(x);
+            book.take(
+                OloOps.key(cr), OloOps.poolList(OloOps.poolEntry(3, T)), OloOps.tagW(cr, OloOps.takeW(false, 5, 0x04))
+            );
         }
     }
 
     /// Every path that moves tokens holds the lock, and every writing entry checks it: from inside each outer path's
-    /// transfer of the reentrant token, each of 16 entries reverts Locked.
+    /// transfer of the reentrant token (takeAndPay's and settlePositionToAddress's pushes, a position's and a batch
+    /// slot's, and a take's AUTO pull among them), each of 18 entries reverts Locked.
     function test_reentrancy_matrix() public {
         _rtSetup();
-        for (uint256 o; o < 14; ++o) {
-            for (uint256 k; k < 16; ++k) {
+        for (uint256 o; o < 18; ++o) {
+            for (uint256 k; k < 18; ++k) {
                 uint256 snap = vm.snapshotState();
                 rt.arm(address(book), _inner(k));
                 uint256 a0 = rt.attempts();

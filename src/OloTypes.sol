@@ -20,11 +20,10 @@ uint256 constant KEY_OWNER_SHIFT = TOKEN_ID_BITS;
 uint256 constant KEY_BITS = TOKEN_ID_BITS;
 uint256 constant KEY_MASK = C_TOKEN_ID_MASK;
 
-// A balance account's word (AccountLib): amount 0-127 | USED 255; the fee pot's (owner 0's account): amount 0-254 |
-// USED 255.
-uint256 constant ACCOUNT_AMOUNT_MASK = 0xffffffffffffffffffffffffffffffff;
+// A balance account's word (AccountLib): amount 0-254 | USED 255, an owner's account and the fee pot (owner 0's
+// account) alike.
+uint256 constant ACCOUNT_AMOUNT_MASK = 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
 uint256 constant ACCOUNT_USED = 0x8000000000000000000000000000000000000000000000000000000000000000;
-uint256 constant POT_AMOUNT_MASK = 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
 
 // A pool position's word (PoolWord): tick 0-25 | q 26-32 | open 33-62 | filled 63-92 | isBid 93 | USED 94 | 95
 // unused (zero) | owner 96-255. open and filled are units of 10^q base wei.
@@ -44,7 +43,8 @@ uint256 constant POS_MASK = 0xffffffff;
 /// PriceGrid.MAX_TICK < 2^26).
 uint256 constant TICK_FIELD = 0x3ffffff;
 /// @dev A 112-bit amount field of a params word or a batch order: every amount an order or a take is given is below
-/// 2^112 (a deposit's and a withdrawal's amounts, and an account's balance, AccountLib.AMOUNT_MASK, are 128 bits).
+/// 2^112 (a multicall DEPOSIT's or WITHDRAW's amount is 128 bits, and an account's balance, AccountLib.AMOUNT_MASK,
+/// 255).
 uint256 constant AMOUNT_FIELD = 0xffffffffffffffffffffffffffff;
 /// @dev Open and filled, once shifted down by POOL_OPEN: nonzero while the position holds an order.
 uint256 constant POOL_LIVE_MASK = 0xfffffffffffffff;
@@ -86,6 +86,20 @@ library OloSlots {
         assembly ("memory-safe") {
             mstore(0x00, c)
             mstore(0x20, or(shl(224, and(pos, POS_MASK)), shl(216, TAG_ORDER)))
+            slot := keccak256(0x00, 0x25)
+        }
+    }
+
+    /// @notice `orderSlot`'s slot, for warmPool's loop alone: keccak256(C | pos u32 | 0x01). Each of the two has one
+    /// call site in OloBookExt, so via-IR inlines both; with `orderSlot` called there twice (warmPool's loop and
+    /// `settlePositionToAddress`), it went out of line, 21 gas more a warmed position (measured). Not `orderSlot`'s
+    /// text: the optimizer merges functions of the same code into one, which undid the split (+21, measured).
+    /// `shl(224, pos)` keeps pos's low 32 bits by itself, so `orderSlot`'s mask is left out and the slot is the same
+    /// (OloSlotsHash holds the two to one preimage).
+    function warmSlot(MarketWord c, uint256 pos) internal pure returns (uint256 slot) {
+        assembly ("memory-safe") {
+            mstore(0x00, c)
+            mstore(0x20, or(shl(224, pos), shl(216, TAG_ORDER)))
             slot := keccak256(0x00, 0x25)
         }
     }
@@ -201,25 +215,20 @@ library PoolLib {
     }
 }
 
-/// @notice A balance account: (owner, token) -> one word (OloSlots.ownedKey). amount 0-127 |
-/// USED 255: the first credit writes the word, USED keeps it nonzero at a zero balance so later credits rewrite it. The
-/// owner is in the key, not the word: there is nothing to check and nobody else's to take. Owner 0's account of every
-/// token is the protocol's fee pot, and holds amount 0-254 | USED 255: its flows are unsigned (a settle's credit,
-/// `collectFees`), and a fee that no owner's account could hold still has somewhere to go, so a settle that pays it
-/// is never blocked.
+/// @notice A balance account: (owner, token) -> one word (OloSlots.ownedKey). amount 0-254 | USED 255: the first credit
+/// writes the word, USED keeps it nonzero at a zero balance so later credits rewrite it. The owner is in the key, not
+/// the word: there is nothing to check and nobody else's to take. Owner 0's account of every token is the protocol's
+/// fee pot. Every account holds up to 2^255 - 1, more than any one settle owes (an order's quote is below 2^234, a
+/// batch slot's four below 2^236), so a settle credited to the account is never refused for its size: the pot's since
+/// 2026-11-03, an owner's since 2026-11-22 (an owner's held 2^128 - 1 before, and a cancel whose proceeds
+/// passed it could only be settled through the wallet, which a paused quote token blocks, the open base with it).
 library AccountLib {
     uint256 internal constant USED = ACCOUNT_USED;
     uint256 internal constant AMOUNT_MASK = ACCOUNT_AMOUNT_MASK;
-    uint256 internal constant POT_MASK = POT_AMOUNT_MASK;
 
+    /// @notice The balance in an account's word: every bit but USED.
     function amountOf(uint256 word) internal pure returns (uint256) {
         return word & AMOUNT_MASK;
-    }
-
-    /// @notice The pot's balance from its word: every bit but USED. An owner's word never has bits 128-254 set, so
-    /// this reads an account too (`balanceOf`).
-    function potOf(uint256 word) internal pure returns (uint256) {
-        return word & POT_MASK;
     }
 }
 

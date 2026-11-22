@@ -116,6 +116,30 @@ contract OloMakerShareTest is OloBase {
         assertFalse(pairSet);
     }
 
+    /// A listing takes the share in force when it runs, not when its lister read it: the
+    /// lister reads 5,000; the owner's move of the global share to 0 lands first; the market lists at 0, its listing
+    /// fee kept. The default back at 5,000, the same listing again is MarketExists; the owner sets the market's share
+    /// (its version 2), before any order rests in version 1. A lister that must list at a share reads
+    /// `pairDefaultsOf` and lists in one transaction. Docs only ("Known issues").
+    function test_a_listing_takes_the_share_in_force_when_it_runs() public {
+        book.setGlobalMakerShare(5_000);
+        book.setCurrentListingFee(0.01 ether);
+        MockERC20 a = _token("A");
+        (uint16 seen,,) = _sharesOf(address(a), address(quote));
+        assertEq(seen, 5_000, "what the lister reads");
+        book.setGlobalMakerShare(0); // lands first
+        uint256 held = address(book).balance;
+        uint32 id = book.listMarketQuote{value: 0.01 ether}(address(a), address(quote), 50, 6, 1, 0);
+        assertEq(_shareOf(id), 0, "listed at the share in force");
+        assertEq(address(book).balance - held, 0.01 ether, "the listing fee kept");
+        book.setGlobalMakerShare(5_000);
+        vm.expectRevert(IOloBookBase.MarketExists.selector);
+        book.listMarketQuote{value: 0.01 ether}(address(a), address(quote), 50, 6, 1, 0);
+        book.setMarketMakerShare(id, 5_000);
+        assertEq(_shareOf(id), 5_000, "the owner sets it, the market's next version");
+        assertEq(book.configOf(id).version(), 2);
+    }
+
     // ================================================================ pair
 
     /// A pair's share takes the global share's place, above it and below it, for both of its markets' sides (either

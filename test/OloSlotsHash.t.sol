@@ -6,9 +6,9 @@ import {Test} from "forge-std/Test.sol";
 import {MarketWord} from "../src/interfaces/MarketWord.sol";
 import {BatchLib, OloSlots, TAG_BATCH, TAG_ORDER, TAG_LISTING} from "../src/OloTypes.sol";
 
-/// OloSlots' three slot hashes, written in assembly over the scratch space, held to the same preimages spelled out
-/// with `abi.encodePacked` (a changed preimage would move every order, slot and share word, and nothing else would
-/// notice).
+/// OloSlots' slot hashes, written in assembly over the scratch space, held to the same preimages spelled out with
+/// `abi.encodePacked` (a changed preimage would move every order, slot and share word, and nothing else would notice).
+/// `warmSlot` is held to `orderSlot`'s preimage: warmPool writes the words `orderSlot` reads.
 contract OloSlotsHashTest is Test {
     /// keccak256(C | pos u32 | 0x01), 37 bytes.
     function _orderSlotPacked(MarketWord c, uint256 pos) internal pure returns (uint256) {
@@ -28,6 +28,12 @@ contract OloSlotsHashTest is Test {
 
     function testFuzz_orderSlot_preimage(uint256 c, uint256 pos) public pure {
         assertEq(OloSlots.orderSlot(MarketWord.wrap(c), pos), _orderSlotPacked(MarketWord.wrap(c), pos));
+    }
+
+    /// warmPool's hash, `orderSlot`'s preimage: every position, those past 2^32 among them (their low 32 bits).
+    function testFuzz_warmSlot_preimage(uint256 c, uint256 pos) public pure {
+        assertEq(OloSlots.warmSlot(MarketWord.wrap(c), pos), _orderSlotPacked(MarketWord.wrap(c), pos));
+        assertEq(OloSlots.warmSlot(MarketWord.wrap(c), pos), OloSlots.orderSlot(MarketWord.wrap(c), pos));
     }
 
     function testFuzz_batchSlot_preimage(uint256 c, address maker, uint256 slot) public pure {

@@ -196,6 +196,56 @@ contract OloMakerFloorTest is OloBase {
         book.take(OloOps.key(c0), list, OloOps.tagW(c0, OloOps.takeW(true, 6e31 + 1, OloOps.WALLET)));
     }
 
+    /// The sum's guards refuse only a sum past 2^235. With L = 2^235, f = 10^56 and N =
+    /// floor(L / f) = 552,139,707,743,245, bids at decade 60 (P = 1e22) whose amount x mantissa sum to N exactly (six
+    /// of 5,521,353,832 units at mantissa 100,000 between them, 43,245 at 100,001) and a bid of one unit at the floor
+    /// (decade 4, v = 100,000): a sell of them all aligns N down by 10^56, to N x 10^56 + 100,000, below L (L mod
+    /// 10^56 is about 1.03e55). A guard of `sum >= L / f` refused it; `>` lets it through, in base mode (`_accrue`)
+    /// and in quote mode (`_affordable`), and the sell pays floor(Q) less ceil(Q f) of Q = N x 10^17 + 10^-34. One
+    /// more unit at decade 60 puts the sum past the quotient and the take past L: refused.
+    function test_a_sum_at_the_quotient_boundary_passes() public {
+        uint256 d60 = 54_000_000; // decade 60, mantissa 100,000: P = 1e22
+        uint256 n = uint256(1 << 235) / 1e56;
+        assertEq(n, 552_139_707_743_245);
+        uint256 units = 5_521_353_832; // at mantissa 100,000
+        assertEq(units * 100_000 + 43_245 * 100_001, n, "the decade-60 bids sum to N");
+        bytes memory entries;
+        vm.startPrank(honest);
+        for (uint32 i; i < 6; ++i) {
+            uint256 amount = i < 5 ? units / 6 : units - 5 * (units / 6);
+            book.place(OloOps.key(c0), OloOps.placeW(true, d60, amount, 10 + i, 0x02));
+            entries = bytes.concat(entries, OloOps.poolEntry(10 + i, d60));
+        }
+        book.place(OloOps.key(c0), OloOps.placeW(true, d60 + 1, 43_245, 16, 0x02));
+        book.place(OloOps.key(c0), OloOps.placeW(true, FLOOR, 1, 17, 0x02));
+        vm.stopPrank();
+        bytes memory list =
+            OloOps.poolList(bytes.concat(entries, OloOps.poolEntry(16, d60 + 1), OloOps.poolEntry(17, FLOOR)));
+        uint256 total = units + 43_245 + 1;
+        uint256 quote = n * 1e17; // floor(Q)
+        uint256 fee = n * 2e13 + 1; // ceil(Q x 200 / 1e6): n x 2e13 and 2e-38
+        uint256 snap = vm.snapshotState();
+        vm.prank(taker);
+        (uint256 b, uint256 q) = book.take(OloOps.key(c0), list, OloOps.tagW(c0, OloOps.takeW(false, total, 0x01)));
+        assertEq(b, total, "base mode: every bid filled");
+        assertEq(q, quote - fee, "floor(Q) less ceil(Q f)");
+        vm.revertToState(snap);
+        vm.prank(taker);
+        (b, q) = book.take(OloOps.key(c0), list, OloOps.tagW(c0, OloOps.quoteW(false, quote, 0x01)));
+        assertEq(b, total, "quote mode: every bid filled");
+        assertEq(q, quote - fee);
+        vm.revertToState(snap);
+        // one more unit at decade 60: the sum N + 100,000 is past the quotient, N x 10^56 + 10^61 past L
+        vm.prank(honest);
+        book.place(OloOps.key(c0), OloOps.placeW(true, d60, 1, 18, 0x02));
+        list = OloOps.poolList(
+            bytes.concat(entries, OloOps.poolEntry(18, d60), OloOps.poolEntry(16, d60 + 1), OloOps.poolEntry(17, FLOOR))
+        );
+        vm.prank(taker);
+        vm.expectRevert(IOloBookBase.AmountOverflow.selector);
+        book.take(OloOps.key(c0), list, OloOps.tagW(c0, OloOps.takeW(false, total + 1, 0x01)));
+    }
+
     /// `_accrue`'s first two bounds stop a multiply that would wrap: 570,855 base wei at decade 73 (TOP) and the
     /// floor's 1 wei are 69 decades apart. Floor first, the TOP fill is v x 10^69 with v = 5.7e10, past 2^256; TOP
     /// first, aligning its sum down to decade 4 multiplies it by 10^69 alike. Either way the take reverts

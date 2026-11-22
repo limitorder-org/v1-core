@@ -11,6 +11,7 @@ import {MarketWord} from "../src/interfaces/MarketWord.sol";
 import {PriceGrid} from "../src/libraries/PriceGrid.sol";
 import {OloMath} from "../src/libraries/OloMath.sol";
 import {PoolLib, PoolWord} from "../src/OloTypes.sol";
+import {BatchView} from "./BatchView.sol";
 
 /// The precise-fills model on the pool path: amounts in base wei stored as units x 10^q, one grid for every market,
 /// takes that fill any amount in whole units and round once, FOK on the last order's unit, takeThenRest with its own q,
@@ -617,6 +618,113 @@ contract OloPreciseTest is OloBase {
         vm.prank(taker);
         book.takeThenRest(OloOps.key(cb), "", OloOps.tagW(cb, OloOps.restW(true, 1_001, BTC_99990, 0, 79)));
         assertTrue(PoolWord.wrap(book.orderWord(cb, 79)).isLive());
+    }
+
+    /// toUnits stores (2^30 - 1) x 10^q whole and 2^30 x 10^q as 1,073,741,820 x 10^q, 3 x 10^q less: at a boundary a
+    /// larger amount stores less. A takeThenRest's remainder is valued as stored, so a
+    /// minQuote between the two leaves the larger remainder unrested. WETH/USDC at $2,500 (tick 26,250,000, P =
+    /// 2.5e-9), 1,000 ppm, minQuote 2,684,354,551, an ask of F = 1,073,741,823e9 wei: a takeThenRest buying 2F rests F
+    /// (2,684,354,557.5 quote wei). The ask's maker shrinks it by 1 gwei before the call: the remainder F + 1e9 =
+    /// 2^30 x 10^9 stores 1,073,741,820e9 (2,684,354,550), below minQuote, and nothing rests (rested 0). Docs only
+    /// ("Known issues").
+    function test_a_remainder_across_a_units_boundary_can_store_less() public {
+        MockERC20 weth = new MockERC20("WETH", "WETH", 18);
+        MockERC20 usd = new MockERC20("USDC", "USDC", 6);
+        MarketWord mc = book.configOf(book.listMarketQuote(address(weth), address(usd), 1000, 6, 2_684_354_551, 0));
+        uint256 tick = 26_250_000;
+        uint256 f = 1_073_741_823e9;
+        (uint256 q, uint256 units) = OloMath.toUnits(f);
+        assertEq(units * 10 ** q, f, "F stores whole (q 9)");
+        (q, units) = OloMath.toUnits(f + 1e9);
+        assertEq(q, 10);
+        assertEq(units * 10 ** q, 1_073_741_820e9, "F + 1 gwei stores 3 gwei less than F");
+        address mk = address(0x5E11E2);
+        weth.mint(mk, f);
+        vm.startPrank(mk);
+        weth.approve(address(book), type(uint256).max);
+        book.place(OloOps.key(mc), OloOps.placeW(false, tick, f, 1, 0x02));
+        vm.stopPrank();
+        usd.mint(taker, 1e13);
+        vm.prank(taker);
+        usd.approve(address(book), type(uint256).max);
+        bytes memory list = OloOps.poolList(OloOps.poolEntry(1, tick));
+        uint256 params = OloOps.tagW(mc, OloOps.restW(true, 2 * f, tick, OloOps.WALLET, 2));
+        uint256 snap = vm.snapshotState();
+        vm.prank(taker);
+        (uint256 got,, uint256 rested,) = book.takeThenRest(OloOps.key(mc), list, params);
+        assertEq(got, f);
+        assertEq(rested, f, "the remainder F rests whole");
+        vm.revertToState(snap);
+        vm.prank(mk);
+        book.modify(OloOps.key(mc), OloOps.tagW(mc, OloOps.modifyW(1, tick, f - 1e9, 0x02)));
+        vm.prank(taker);
+        (got,, rested,) = book.takeThenRest(OloOps.key(mc), list, params);
+        assertEq(got, f - 1e9, "the fill completes");
+        assertEq(rested, 0, "the larger remainder stores below minQuote: nothing rests");
+        assertFalse(PoolWord.wrap(book.orderWord(mc, 2)).isLive());
+    }
+
+    /// A modify that keeps an order's tick and open amount is a rest like any other, checked against minQuote, which a
+    /// take may have left the order below. On BTC/USDC at $100,000 (minQuote 1 USDC, 1,000
+    /// sat): an ask of 1,500 sat, 700 taken, keeps 800 open (0.8 USDC). Kept, its modify reverts SizeOutOfRange, and a
+    /// claim pays the fills, the order resting on. In a batch slot the same sub-order named unchanged reverts the whole
+    /// modify, its siblings' reprices with it; left out of the mask, the siblings reprice, and a batch claim pays its
+    /// fills. Docs only ("Known issues").
+    function test_a_kept_modify_below_min_quote_reverts_and_claim_pays() public {
+        address a = _trader();
+        uint256 fills = 700_000; // 700 sat at 1,000 quote wei
+        uint256 makerFee = 140; // their fee, 200 ppm, at a maker share of 10,000
+        vm.prank(a);
+        book.place(OloOps.key(cb), OloOps.placeW(false, BTC_100K, 1_500, 1, 0));
+        vm.prank(taker);
+        book.take(
+            OloOps.key(cb), OloOps.poolList(OloOps.poolEntry(1, BTC_100K)), OloOps.tagW(cb, OloOps.takeW(true, 700, 0))
+        );
+        vm.prank(a);
+        vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
+        book.modify(OloOps.key(cb), OloOps.tagW(cb, OloOps.modifyW(1, BTC_100K, 800, 0)));
+        vm.prank(a);
+        assertEq(book.claim(OloOps.key(cb), OloOps.tagW(cb, OloOps.posW(1, 0))), fills, "claim pays the fills");
+        (, uint256 open, uint256 filled,,) = book.orderOf(cb, 1);
+        assertEq(open, 800, "the order rests on");
+        assertEq(filled, 0);
+        // a batch slot: sub-order 0 the same ask, 1-3 asks of 2,000 sat above it; 700 of sub-order 0 taken
+        uint256[4] memory orders = [
+            OloOps.sub(BTC_100K, 1_500),
+            OloOps.sub(BTC_100010, 2_000),
+            OloOps.sub(BTC_100010 + 10, 2_000),
+            OloOps.sub(BTC_100010 + 20, 2_000)
+        ];
+        vm.prank(a);
+        _mb(cb, OloOps.batchW(OloOps.POST, false, 0, 0, 0, orders));
+        vm.prank(taker);
+        book.take(
+            OloOps.key(cb),
+            OloOps.batchList(OloOps.slotGroup(a, 0, 0x1, [BTC_100K, 0, 0, 0])),
+            OloOps.tagW(cb, OloOps.takeW(true, 700, 0))
+        );
+        // a requote naming all four, sub-order 0 as it is (800 sat): refused whole
+        uint256[4] memory requote = [
+            OloOps.sub(BTC_100K, 800),
+            OloOps.sub(BTC_100010 + 30, 2_000),
+            OloOps.sub(BTC_100010 + 40, 2_000),
+            OloOps.sub(BTC_100010 + 50, 2_000)
+        ];
+        vm.prank(a);
+        vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
+        _mb(cb, OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0xf, requote));
+        // naming 1-3 only: they reprice, sub-order 0 untouched; a batch claim pays its fills
+        vm.prank(a);
+        _mb(cb, OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0xe, requote));
+        (uint256 word, uint256 set) = book.batchOf(cb, a, 0);
+        assertEq(BatchView.openOf(word, 0), 800);
+        assertEq(BatchView.filledOf(word, set, 0), 700);
+        uint256 q0 = _b(a, usdc);
+        vm.prank(a);
+        _mb(cb, OloOps.maskW(OloOps.CLAIM, 0, 0, 0));
+        assertEq(_b(a, usdc) - q0, fills + makerFee, "the batch claim pays sub-order 0's fills");
+        (word, set) = book.batchOf(cb, a, 0);
+        assertEq(BatchView.openOf(word, 0), 800, "sub-order 0 rests on");
     }
 
     /// minQuote: every resting order is worth at least minQuote at its tick: a place, a modify, a takeThenRest's rest

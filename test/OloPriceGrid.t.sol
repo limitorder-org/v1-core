@@ -652,9 +652,9 @@ contract OloPriceGridTest is OloBase {
     /// The largest order the contract takes at the grid's top: 2^112 - 1 base wei (stored as units of 10^25) at
     /// MAX_TICK, about 2^232 quote wei. A bid escrows exactly amount x P through the wallet and its cancel refunds it
     /// exactly; an ask of the same size, bought whole, pays its quote and a 50% fee (both past 2^128); the maker's
-    /// claim through its accounts reverts AmountOverflow and through the wallet pays the proceeds; at a share of 0 the
-    /// pot holds the whole fee and `collectFees` pays it out; the contract keeps nothing (the top decade's quotes are
-    /// integers, and the fee rounds once).
+    /// claim pays the proceeds whole, to its account (past 2^128 - 1, which an owner's account holds since 2026-11-22)
+    /// or through the wallet; at a share of 0 the pot holds the whole fee and `collectFees` pays it out; the contract
+    /// keeps nothing (the top decade's quotes are integers, and the fee rounds once).
     function test_extreme_top_of_grid() public {
         _grid(18, 6, 500_000, 0);
         uint256 amount = (1 << 112) - 1;
@@ -682,15 +682,18 @@ contract OloPriceGridTest is OloBase {
         assertEq(got, stored);
         assertEq(paid, value + feeX);
         assertEq(tq - q.balanceOf(taker), paid);
-        assertGt(feeX, type(uint128).max, "the fee alone is past an account");
+        assertGt(feeX, type(uint128).max, "the fee alone is past an owner's account before 2026-11-22");
+        uint256 qId = book.tokenId(address(q));
+        uint256 snap = vm.snapshotState();
+        uint256 qa = book.balanceOf(qId, a);
         vm.prank(a);
-        vm.expectRevert(IOloBookBase.AmountOverflow.selector);
-        book.claim(OloOps.key(cg), OloOps.tagW(cg, OloOps.posW(2, 0)));
+        assertEq(book.claim(OloOps.key(cg), OloOps.tagW(cg, OloOps.posW(2, 0))), value);
+        assertEq(book.balanceOf(qId, a) - qa, value, "the proceeds to the account, whole, past 2^128 - 1");
+        vm.revertToState(snap);
         uint256 wq = q.balanceOf(a);
         vm.prank(a);
         assertEq(book.claim(OloOps.key(cg), OloOps.tagW(cg, OloOps.posW(2, 0x02))), value);
         assertEq(q.balanceOf(a) - wq, value, "the proceeds through the wallet; the maker's part of the fee is 0");
-        uint256 qId = book.tokenId(address(q));
         assertEq(book.balanceOf(qId, address(0)), value / 2, "the pot holds the whole floored fee");
         assertEq(book.collectFees(address(q)), value / 2);
         assertEq(b.balanceOf(address(book)), 0);
@@ -720,10 +723,10 @@ contract OloPriceGridTest is OloBase {
     /// A batch slot at the grid's top: four bids at MAX_TICK of the largest amounts (2^112 - 1, 10^33 + 7,
     /// 1.23456789e28, 2^100; q 25, 24, 20 and 22), posted through the wallet at a 0.3% fee and a maker share of 0. The
     /// post escrows exactly stored x P each; two sells of one unit part-fill sub-orders 0 and 1, a third fills
-    /// sub-order 2 whole; every sell receives its exact quote less the fee rounded up. Cancelling all through the
-    /// accounts would refund more than an account holds (AmountOverflow); through the wallet it refunds the open
-    /// amounts and pays the fills' base exactly, the fees floored per sub-order go to the pot (past 2^128), and the
-    /// contract keeps the takes' fee roundings alone.
+    /// sub-order 2 whole; every sell receives its exact quote less the fee rounded up. Cancelling all refunds the
+    /// open amounts and pays the fills' base exactly, to the accounts (past 2^128 - 1, which an owner's account holds
+    /// since 2026-11-22) or through the wallet alike; the fees floored per sub-order go to the pot (past 2^128), and
+    /// the contract keeps the takes' fee roundings alone.
     function test_batch_at_the_top() public {
         _grid(6, 6, 3000, 0);
         uint256 px = 999_999e30;
@@ -759,20 +762,26 @@ contract OloPriceGridTest is OloBase {
         assertEq(BatchView.filledOf(word, set, 1), unit[1]);
         assertEq(BatchView.filledOf(word, set, 2), stored[2]);
         assertEq(BatchView.openOf(word, 3), stored[3]);
-        // the cancel of all: through the accounts the refunds pass 2^128 - 1; through the wallet they are paid
+        // the cancel of all, to the accounts (the refunds pass 2^128 - 1) and through the wallet: the same amounts
+        uint256 refunds = (stored[0] - unit[0] + stored[1] - unit[1] + stored[3]) * px;
+        uint256 qId = book.tokenId(address(q));
+        uint256 bId = book.tokenId(address(b));
+        uint256 snap = vm.snapshotState();
+        uint256 qa = book.balanceOf(qId, z);
+        uint256 ba = book.balanceOf(bId, z);
         vm.prank(z);
-        vm.expectRevert(IOloBookBase.AmountOverflow.selector);
         _mb(cg, OloOps.maskW(OloOps.CANCEL, 0, 0, 0xf));
+        assertEq(book.balanceOf(qId, z) - qa, refunds, "the open amounts' quote to the account, whole");
+        assertEq(book.balanceOf(bId, z) - ba, unit[0] + unit[1] + stored[2], "the fills' base to the account");
+        vm.revertToState(snap);
         uint256 q0 = q.balanceOf(z);
         uint256 b0 = b.balanceOf(z);
         vm.prank(z);
         _mb(cg, OloOps.maskW(OloOps.CANCEL, 0, 0x02, 0xf));
-        uint256 refunds = (stored[0] - unit[0] + stored[1] - unit[1] + stored[3]) * px;
         assertEq(q.balanceOf(z) - q0, refunds, "the open amounts' quote, exactly; the maker's part of the fee is 0");
         assertEq(b.balanceOf(z) - b0, unit[0] + unit[1] + stored[2], "the fills' base");
-        uint256 qId = book.tokenId(address(q));
         assertEq(book.balanceOf(qId, address(0)), feeFloored, "the pot: the fees floored per sub-order");
-        assertGt(feeFloored, type(uint128).max, "past an account");
+        assertGt(feeFloored, type(uint128).max, "past an owner's account before 2026-11-22");
         book.collectFees(address(q));
         assertEq(b.balanceOf(address(book)), 0);
         assertEq(q.balanceOf(address(book)), feeRounding, "the takes' fee roundings alone");

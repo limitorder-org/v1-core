@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 
 import {OloBookBase} from "./base/OloBookBase.sol";
 import {IOloBook} from "./interfaces/IOloBook.sol";
+import {IOloBookRelease} from "./interfaces/IOloBookRelease.sol";
 import {IOloBookExt} from "./interfaces/IOloBookExt.sol";
 import {AMOUNT_FIELD, AccountLib, KEY_BITS, OloSlots, PoolWord, TICK_FIELD} from "./OloTypes.sol";
 import {C_KEY_MASK, C_TAG_FIELD, MarketLib} from "./types/Market.sol";
@@ -192,7 +193,7 @@ contract OloBook is IOloBook, OloBookBase {
     /// @dev Each position's word and each batch slot's word is read once and written once.
     function take(MarketWord k, bytes calldata list, uint256 params)
         external
-        lockIf(uint8(params >> TAKE_MODE) & TAKE_WALLET != 0)
+        lockIf(uint8(params >> TAKE_MODE) & TAKE_SETTLE != 0)
         returns (uint256 baseAmount, uint256 quoteAmount)
     {
         // a proprietary market's policy admits the taker, once for the whole list (the makers it fills were admitted
@@ -203,20 +204,42 @@ contract OloBook is IOloBook, OloBookBase {
     }
 
     /// @inheritdoc IOloBook
+    /// @dev Named for its selector (0xfba3dbb0), which sorts after every entry a taker, a maker, a flash or a listing
+    /// calls: the dispatcher compares selectors in order, so none of them pays a comparison more to reach.
+    function takeAndPay(MarketWord k, bytes calldata list, uint256 params, address to)
+        external
+        lock
+        returns (uint256 baseAmount, uint256 quoteAmount)
+    {
+        // a transfer to the contract itself would strand the amount (`withdrawTo`'s rule)
+        if (to == address(this)) revert BadAddress();
+        // the taker admitted as `take` admits it: the caller takes, whoever is paid
+        if (k.isProprietary()) _admit(k.marketId(), false);
+        Walk memory walk = _newWalk(k, params);
+        // `_take`'s steps, written out here so that `take` stays `_take`'s one caller (inlined, as it was)
+        if (walk.mode & ~(TAKE_SETTLE | TAKE_QUOTE | TAKE_FOK) != 0) revert BadFlags();
+        _takeFills(walk, list);
+        // the walk marked TAKE_PAY carries its recipient in the mode word above the mode byte (0: the caller's account)
+        walk.mode |= TAKE_PAY | (uint256(uint160(to)) << TAKE_TO);
+        return _finishTake(walk, 0);
+    }
+
+    /// @inheritdoc IOloBook
     /// @dev Named for its selector (0x315cf9dc), which sorts fifth, between `orderOf` and `balanceOf`: the dispatcher
     /// compares selectors in order, so an entry sorted earlier pays less to reach (takeAndRest's 0x4fd9c7a7 sorted
     /// tenth).
     function takeThenRest(MarketWord k, bytes calldata list, uint256 params)
         external
-        lockIf(uint8(params >> TAKE_MODE) & TAKE_WALLET != 0)
+        lockIf(uint8(params >> TAKE_MODE) & TAKE_SETTLE != 0)
         returns (uint256 baseAmount, uint256 quoteAmount, uint256 rested, uint256 restOrderId)
     {
         // the fills in the version the params' tag names, as `take`'s, the taker admitted as there; the rest in the
         // market's current version, the caller admitted again, as a maker, when anything rests
         if (k.isProprietary()) _admit(k.marketId(), false);
         Walk memory walk = _newWalk(k, params);
-        // base mode only, no fill-or-kill: WALLET and the probes mean something here, the quote and FOK bits do not
-        if (walk.mode & ~(TAKE_WALLET | TAKE_PROBES) != 0) revert BadFlags();
+        // base mode only, no fill-or-kill: the settle bits and the probes mean something here, the quote and FOK bits
+        // do not
+        if (walk.mode & ~(TAKE_SETTLE | TAKE_PROBES) != 0) revert BadFlags();
         _takeFills(walk, list);
         uint256 rest = walk.remaining;
         uint256 tick = (params >> REST_TICK) & TICK_FIELD;
@@ -470,8 +493,8 @@ contract OloBook is IOloBook, OloBookBase {
     function balanceOf(uint256 id, address owner) external view returns (uint256) {
         // an id past the registry's 32 bits would spill into the owner's bits and read another owner's account
         if (id >> KEY_BITS != 0) revert UnknownToken();
-        // every bit but USED: an owner's word never has bits 128-254 set, so this reads the pot and an account alike
-        return AccountLib.potOf(_accounts[OloSlots.ownedKey(id, owner)]);
+        // every bit but USED, an owner's account and the pot alike
+        return AccountLib.amountOf(_accounts[OloSlots.ownedKey(id, owner)]);
     }
 
     /// @inheritdoc IOloBook
@@ -624,6 +647,17 @@ contract OloBook is IOloBook, OloBookBase {
 
     /// @inheritdoc IOloBookExt
     function flash(address, uint256, bytes calldata) external {
+        _delegate();
+    }
+
+    /// @notice `IOloBookRelease.settlePositionToAddress` (0xffff91db), forwarded to OloBookExt; any other call that
+    /// names no entry reverts, with no data, as without a fallback. Not payable: a call carrying the native currency
+    /// reverts.
+    /// @dev A fallback rather than a stub: a stub's decoding of `to` moved the address check out of line for every
+    /// entry that takes an address (about 30 gas each, measured). The fallback runs only once every selector has
+    /// missed, so it costs no entry a comparison, and it decodes nothing.
+    fallback() external {
+        if (msg.sig != IOloBookRelease.settlePositionToAddress.selector) revert();
         _delegate();
     }
 
