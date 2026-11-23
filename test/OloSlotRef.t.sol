@@ -226,13 +226,16 @@ contract OloSlotRefTest is OloBase {
         mv.pot = s.fee - makerPart;
         int256 quoteFlow = int256(s.quoteIn + makerPart) - int256(s.quoteOut);
         int256 baseFlow = int256(s.baseIn) - int256(s.baseOut);
-        if (flags == 0) {
+        if (flags & 0x06 == 0) {
+            // no flags, or CALLBACK alone (nothing pulled): every debit from the account
             bool shortQ = quoteFlow < 0 && b.acctQ < uint256(-quoteFlow);
             bool shortB = baseFlow < 0 && b.acctB < uint256(-baseFlow);
             if (shortQ || shortB) return IOloBookBase.InsufficientBalance.selector;
         }
         (mv.acctQ, mv.walQ) = _split(flags, b.acctQ, quoteFlow);
         (mv.acctB, mv.walB) = _split(flags, b.acctB, baseFlow);
+        // CALLBACK with a pull: the maker has no code to call back, BadAddress at the first pull
+        if (flags & 0x08 != 0 && (mv.walQ < 0 || mv.walB < 0)) return IOloBookBase.BadAddress.selector;
         return bytes4(0);
     }
 
@@ -367,14 +370,16 @@ contract OloSlotRefTest is OloBase {
         else if (e == 8) amount = MAX_AMOUNT;
     }
 
-    /// Settle flags: none half the time, WALLET, AUTO or both an eighth each, now and then a bit that means nothing.
+    /// Settle flags: none half the time, WALLET, AUTO or both an eighth each, now and then a bit that means nothing,
+    /// and now and then CALLBACK with any of them (a maker without code: BadAddress when anything is pulled).
     function _flags(uint256 r) internal pure returns (uint8) {
         uint256 f = r % 16;
-        if (f < 8 || f == 15) return 0;
+        if (f < 8) return 0;
         if (f < 10) return 0x02;
         if (f < 12) return 0x04;
         if (f < 14) return 0x06;
-        return [uint8(0x01), 0x08, 0x10, 0x80][(r >> 4) % 4];
+        if (f == 14) return [uint8(0x08), 0x0a, 0x0c, 0x0e][(r >> 4) % 4];
+        return [uint8(0x01), 0x10, 0x20, 0x80][(r >> 4) % 4];
     }
 
     /// A random operation's words on a slot holding `word` and `set`: post 5, replace 5, modify 5, cancel 2 and claim 3

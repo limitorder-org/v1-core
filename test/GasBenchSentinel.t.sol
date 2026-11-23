@@ -54,9 +54,9 @@ contract GasBenchSentinel is OloSentinelBase {
         // a cancel by the guardian
         vm.prank(ADMIN);
         sentinel.schedule(_one(_fee(m, 80)));
-        bytes32[] memory keys = _keys(sentinel.keyOf(_fee(m, 80)));
+        bytes[] memory ops = _one(_fee(m, 80));
         vm.prank(GUARDIAN);
-        sentinel.cancel(keys);
+        sentinel.cancel(ops);
         _logS("cancel_by_guardian", _gas());
 
         // a setting of the sentinel's own

@@ -12,7 +12,7 @@ import {IOloBookExt} from "../src/interfaces/IOloBookExt.sol";
 import {IOloFlashCallback} from "../src/interfaces/IOloFlashCallback.sol";
 import {IOloMarketPolicy} from "../src/interfaces/IOloMarketPolicy.sol";
 import {MarketWord} from "../src/interfaces/MarketWord.sol";
-import {PoolWord} from "../src/OloTypes.sol";
+import {AccountLib, PoolWord} from "../src/OloTypes.sol";
 
 /// A flash's caller for the tests: `run` starts a flash whose callback runs a program of steps, each a call the
 /// borrower makes as itself (on the OLO EVM contract when the step's target is zero), a failure reverting the flash
@@ -475,15 +475,17 @@ contract OloFlashTest is OloBase {
         f.run(address(quote), 0, _none());
     }
 
-    /// An account holds at most 2^128 - 1: a flash past it is AmountOverflow, also where the credit's add would
-    /// overflow 256 bits (a balance of 1 and an amount of 2^256 - 1: the check before the add, not a panic).
+    /// An account holds at most 2^255 - 1: a flash past it is AmountOverflow, also where the credit's add would
+    /// overflow 256 bits (a balance of 1 and an amount of 2^256 - 1: the check before the add, not a panic). 2^128,
+    /// past an owner's account before 2026-11-22, is credited and repaid.
     function test_flash_amount_past_an_account() public {
         FlashBorrower f = _fb();
         vm.expectRevert(IOloBookBase.AmountOverflow.selector);
+        f.run(address(quote), 1 << 255, _none());
         f.run(address(quote), 1 << 128, _none());
         _fund(f, quote, 1);
         vm.expectRevert(IOloBookBase.AmountOverflow.selector);
-        f.run(address(quote), type(uint128).max, _none());
+        f.run(address(quote), AccountLib.AMOUNT_MASK, _none());
         vm.expectRevert(IOloBookBase.AmountOverflow.selector);
         f.run(address(quote), type(uint256).max, _none());
     }

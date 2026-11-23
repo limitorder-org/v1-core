@@ -29,7 +29,11 @@ interface IOloBookExt {
     /// a later fee change neither frees them nor takes others); the market's id goes into its config word, so C names
     /// its market, at version 1. The lister does not choose the market's maker share: it starts at the pair's share,
     /// when the owner set one, else the global share, 0 as deployed (the protocol takes the whole fee;
-    /// `pairDefaultsOf`), and the market keeps it until `setMarketMakerShare`. A listing sends
+    /// `pairDefaultsOf`), and the market keeps it until `setMarketMakerShare`. The share is read when the listing runs,
+    /// not when it was sent: a default the owner changes in between lists the market at the new one (the listing fee
+    /// kept, its parameters listed for good), and the owner sets the market's share again. A lister that must list at
+    /// a share reads `pairDefaultsOf` and lists in one transaction, from a contract (a proprietary lister: an allowed
+    /// one), or under an OloSentinel watches its scheduled default changes, each a delay ahead. A listing sends
     /// the listing fee exactly, `listingFeeCurrent` wei of the native currency (BadListingFee otherwise), 0 until the
     /// owner sets one; the fees stay in the contract for `collectFees(address(0))`.
     /// @param base The base token, a contract
@@ -202,14 +206,14 @@ interface IOloBookExt {
     /// each settling as it would outside a flash. A withdrawal moves the OLO EVM contract's own tokens out, so a flash
     /// lends whatever the OLO EVM contract holds of the token (orders' escrow, every account and the fee pot), to come
     /// back, by a deposit or by what the callback earns, before the callback returns. The credit is checked as any
-    /// credit is (the account stays within 2^128 - 1: AmountOverflow), not against what the OLO EVM contract holds: a
+    /// credit is (the account stays within 2^255 - 1: AmountOverflow), not against what the OLO EVM contract holds: a
     /// credit beyond it can be spent inside the OLO EVM contract, not withdrawn (the transfer fails), and is debited
     /// back either way. The caller must have code to call back: an address without any is BadAddress (an account that
     /// delegates to code, EIP-7702, has some). Not a market entry: no proprietary market's policy is asked (the entries
     /// the callback calls ask theirs). Checks the reentrancy lock at its start (Locked inside another call's token
     /// transfer). Logs Flash after the debit. Named for its selector, 0xf740f328, which sorts after every hot entry's.
     /// @param token A token a listing registered (UnknownToken otherwise)
-    /// @param amount The credit, 1 to 2^128 - 1 (ZeroSize, AmountOverflow)
+    /// @param amount The credit, 1 to 2^255 - 1 (ZeroSize, AmountOverflow)
     /// @param data Passed to the callback as given
     function flash(address token, uint256 amount, bytes calldata data) external;
 }

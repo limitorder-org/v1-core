@@ -79,10 +79,11 @@ interface IOloSentinel {
     /// @notice Admin only, and only while the sentinel owns the OLO EVM contract (NotBookOwner). Schedules `ops`, each
     /// to run from now plus the delay, each under its own key (KeyPending when an op is scheduled for one already;
     /// UnknownOp or MalformedOp when one does not decode). An op runs only in the stretch of ownership it was scheduled
-    /// in: a stretch begins when the sentinel takes the OLO EVM contract over from another owner (`acceptBookOwnership`),
-    /// and an op scheduled at an earlier time (the block's timestamp, in seconds) is stale (it neither runs nor holds its
-    /// key). So no sentinel holds ops for a handover's transaction, its successor's or its own from an earlier
-    /// stretch: each op waits a delay within the stretch, and a chain of sentinels moves a setting as one does.
+    /// in: a stretch begins each time the sentinel takes the OLO EVM contract over from another owner
+    /// (`acceptBookOwnership`), and an op of an earlier stretch is stale (it neither runs nor holds its key), one
+    /// scheduled earlier in the block of a round trip through another owner too: stretches are counted, not timed. So
+    /// no sentinel holds ops for a handover's transaction, its successor's or its own from an earlier stretch: each op
+    /// waits a delay within the stretch, and a chain of sentinels moves a setting as one does.
     /// @param ops The ops, each the calldata its target receives
     /// @return eta The time from which they may run
     function schedule(bytes[] calldata ops) external returns (uint256 eta);
@@ -91,13 +92,19 @@ interface IOloSentinel {
     /// (NotScheduled), its eta come (NotReady) and not passed by GRACE (Expired). An op's revert is the call's, as its
     /// target gave it: nothing runs, and every op stays scheduled. Once the sentinel has handed the OLO EVM contract on,
     /// an op to the OLO EVM contract reverts there (NotOwner), while one of the sentinel's own settings still runs.
+    /// An op is named by its bytes, not by the schedule it waited in: an op scheduled again with the same bytes, after
+    /// the first expired or was cancelled, runs by the same call. An admin whose multisig signs an execute ahead of its
+    /// eta voids that signed transaction (another at its nonce) once the schedule it was signed for is gone.
     /// @param ops The ops, as scheduled
     function execute(bytes[] calldata ops) external;
 
-    /// @notice The admin, or the guardian for any key but a guardian change's (NotCanceller), cancels the op scheduled
-    /// for each of `keys` (NotScheduled when none is, or it expired or is stale).
-    /// @param keys The ops' keys (`keyOf`)
-    function cancel(bytes32[] calldata keys) external;
+    /// @notice The admin, or the guardian for any op but a guardian change (NotCanceller), cancels each of `ops`, as
+    /// scheduled: the op its key holds must be this very op, and live (NotScheduled when the key holds none, another
+    /// op, or one expired or stale; UnknownOp or MalformedOp when an op does not decode). A cancel names the op it
+    /// stops, as `execute` names the op it runs: one sent against an op that the admin has since cancelled and
+    /// replaced under the same key reverts, and the replacement stays scheduled.
+    /// @param ops The ops, as scheduled (each `Scheduled` event's `op`)
+    function cancel(bytes[] calldata ops) external;
 
     /// @notice Anyone. Takes the OLO EVM contract's ownership once its owner has proposed the sentinel (the OLO EVM
     /// contract's second step). Taking it over from another owner begins a new stretch of ownership: every op scheduled

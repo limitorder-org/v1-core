@@ -5,6 +5,7 @@ pragma solidity 0.8.38;
 import {Vm} from "forge-std/Vm.sol";
 import {OloBase} from "./OloBase.sol";
 import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
+import {IOloBookRelease} from "../src/interfaces/IOloBookRelease.sol";
 import {IOwned2Step} from "../src/interfaces/IOwned2Step.sol";
 import {AccountLib, KEY_BITS, KEY_MASK, KEY_OWNER_SHIFT, PoolLib, PoolWord} from "../src/OloTypes.sol";
 import {PriceGrid} from "../src/libraries/PriceGrid.sol";
@@ -89,10 +90,10 @@ contract OloBookTest is OloBase {
         vm.expectRevert(IOloBookBase.NotOrderOwner.selector);
         book.cancel(OloOps.key(c), OloOps.tagW(c, OloOps.posW(7, 0)));
         // a cancel leaves the word dead (USED, the side and the last owner) for the position's next order to rewrite;
-        // bit 3 is no cancel flag
+        // bit 0 is no cancel flag
         vm.prank(b);
         vm.expectRevert(IOloBookBase.BadFlags.selector);
-        book.cancel(OloOps.key(c), OloOps.tagW(c, OloOps.posW(7, 0x08)));
+        book.cancel(OloOps.key(c), OloOps.tagW(c, OloOps.posW(7, 0x01)));
         vm.prank(b);
         book.cancel(OloOps.key(c), OloOps.tagW(c, OloOps.posW(7, 0)));
         assertEq(book.orderWord(c, 7), PoolLib.USED | (1 << 93) | (uint256(uint160(b)) << 96), "dead");
@@ -154,7 +155,7 @@ contract OloBookTest is OloBase {
     }
 
     /// No amount above an account's balance withdraws, however large (one above 2^255 must not read as a credit, and
-    /// 2^255 itself reverts InsufficientBalance, not an overflow panic), and a deposit above 2^128 - 1, the most an
+    /// 2^255 itself reverts InsufficientBalance, not an overflow panic), and a deposit above 2^255 - 1, the most an
     /// account holds, is refused before anything is pulled.
     function test_amounts_past_an_account_revert() public {
         address a = _maker();
@@ -167,7 +168,7 @@ contract OloBookTest is OloBase {
             vm.expectRevert(IOloBookBase.InsufficientBalance.selector);
             book.withdrawTo(address(base), tooMuch[i], address(0xB0B));
         }
-        uint256[3] memory tooBig = [uint256(1) << 128, 1 << 255, type(uint256).max];
+        uint256[2] memory tooBig = [uint256(1) << 255, type(uint256).max];
         for (uint256 i; i < tooBig.length; ++i) {
             vm.prank(a);
             vm.expectRevert(IOloBookBase.AmountOverflow.selector);
@@ -177,14 +178,15 @@ contract OloBookTest is OloBase {
         vm.prank(a);
         book.withdraw(address(base), 1e24);
         assertEq(_bal(a, base), 0, "the whole balance withdraws");
-        // an empty account takes exactly 2^128 - 1
+        // an empty account takes exactly 2^255 - 1 (2^128, an owner's cap before 2026-11-22, on the way)
         address w = address(0xD0D0);
-        base.mint(w, type(uint128).max);
+        base.mint(w, AccountLib.AMOUNT_MASK);
         vm.startPrank(w);
         base.approve(address(book), type(uint256).max);
-        book.deposit(address(base), type(uint128).max);
+        book.deposit(address(base), 1 << 128);
+        book.deposit(address(base), AccountLib.AMOUNT_MASK - (1 << 128));
         vm.stopPrank();
-        assertEq(book.balanceOf(baseId, w), type(uint128).max, "the most an account holds");
+        assertEq(book.balanceOf(baseId, w), AccountLib.AMOUNT_MASK, "the most an account holds");
     }
 
     /// The contract does not count on the token to stop a transfer it cannot make. With a token that moves nothing and
@@ -412,9 +414,10 @@ contract OloBookTest is OloBase {
 
     /// No entry runs inside another's token transfer. From inside a deposit of a token that calls back, every entry is
     /// refused with Locked: those that move only accounts (a place, cancel, claim, modify, take, takeThenRest or batch
-    /// without the wallet flag), those that move tokens themselves (withdraw, withdrawTo, multicall, collectFees), a
-    /// proprietary listing (the token an allowed lister and its policy an address with code, so that only the lock can
-    /// stop it), and, with the token made the owner for the same reason, every one of the owner's setters.
+    /// without the wallet flag), those that move tokens themselves (settlePositionToAddress, withdraw, withdrawTo,
+    /// multicall, collectFees), a proprietary listing (the token an allowed lister and its policy an address with code,
+    /// so that only the lock can stop it), and, with the token made the owner for the same reason, every one of the
+    /// owner's setters.
     function test_no_entry_runs_inside_a_transfer() public {
         ReentrantToken rt = new ReentrantToken();
         uint32 m2 = book.listMarketQuote(address(rt), address(quote), 50, 6, 1, 0);
@@ -424,12 +427,18 @@ contract OloBookTest is OloBase {
         vm.prank(taker);
         rt.approve(address(book), type(uint256).max);
         bytes memory list = OloOps.poolList(OloOps.poolEntry(1, T));
-        bytes[12] memory calls = [
+        bytes[14] memory calls = [
             abi.encodeCall(book.place, (OloOps.key(c2), OloOps.placeW(false, T, 5 * LOT, 1, 0))),
             abi.encodeCall(book.cancel, (OloOps.key(c2), OloOps.tagW(c2, OloOps.posW(1, 0)))),
             abi.encodeCall(book.claim, (OloOps.key(c2), OloOps.tagW(c2, OloOps.posW(1, 0)))),
+            abi.encodeCall(
+                IOloBookRelease.settlePositionToAddress, (OloOps.key(c2), OloOps.tagW(c2, OloOps.posW(1, 0)), taker)
+            ),
             abi.encodeCall(book.modify, (OloOps.key(c2), OloOps.tagW(c2, OloOps.modifyW(1, T + 1, 5 * LOT, 0)))),
             abi.encodeCall(book.take, (OloOps.key(c2), list, OloOps.tagW(c2, OloOps.takeW(true, 5 * LOT, 0)))),
+            abi.encodeCall(
+                book.takeAndPay, (OloOps.key(c2), list, OloOps.tagW(c2, OloOps.takeW(true, 5 * LOT, 0)), taker)
+            ),
             abi.encodeCall(
                 book.takeThenRest, (OloOps.key(c2), list, OloOps.tagW(c2, OloOps.restW(true, 5 * LOT, T, 0, 2)))
             ),
@@ -466,7 +475,7 @@ contract OloBookTest is OloBase {
             book.deposit(address(rt), 1e6);
             _refusedInside(rt, calls.length + k + 1, string(abi.encodePacked("setter ", vm.toString(k))));
         }
-        assertEq(book.balanceOf(book.tokenId(address(rt)), taker), 21e6, "every deposit went through");
+        assertEq(book.balanceOf(book.tokenId(address(rt)), taker), 23e6, "every deposit went through");
         // and nothing the token asked for took effect
         assertEq(book.marketCount(), m2, "no market listed");
         assertEq(MarketWord.unwrap(book.configOf(m2)), MarketWord.unwrap(c2), "the market's fee and share as listed");
@@ -1469,20 +1478,21 @@ contract OloBookTest is OloBase {
         vm.resumeGasMetering();
     }
 
-    /// Flag bits that mean nothing revert BadFlags, whichever entry carries them: a place's bits 0 and 3, a take's or a
-    /// takeThenRest's mode bits 1-3 (its wallet bit is bit 0, a maker entry's bit 1), a multicall's settle bits above
-    /// WALLET | AUTO.
+    /// Flag bits that mean nothing revert BadFlags, whichever entry carries them: a place's bit 0, a take's probes
+    /// (bits 4-6, takeThenRest's alone), a takeThenRest's quote mode and fill-or-kill, a multicall's settle bits
+    /// outside WALLET | AUTO | CALLBACK (the settle bits are 0x02, 0x04, 0x08 on a maker entry; a take's WALLET is its
+    /// bit 0, its AUTO and CALLBACK the maker entries' bits).
     function test_bad_flags() public {
         address a = _maker();
         uint32 pos = _pos();
-        uint8[2] memory placeFlags = [uint8(0x01), 0x08];
+        uint8[1] memory placeFlags = [uint8(0x01)];
         for (uint256 i; i < placeFlags.length; ++i) {
             vm.prank(a);
             vm.expectRevert(IOloBookBase.BadFlags.selector);
             book.place(OloOps.key(c), OloOps.placeW(false, T + 1, 5 * LOT, pos, placeFlags[i]));
         }
-        // a take's mode: bits 2-3 mean nothing, and the probes (bits 4-6) are takeThenRest's alone
-        uint8[5] memory modes = [uint8(0x04), 0x08, 0x10, 0x20, 0x40];
+        // a take's mode: the probes (bits 4-6) are takeThenRest's alone
+        uint8[3] memory modes = [uint8(0x10), 0x20, 0x40];
         for (uint256 i; i < modes.length; ++i) {
             vm.prank(taker);
             vm.expectRevert(IOloBookBase.BadFlags.selector);
@@ -1492,8 +1502,8 @@ contract OloBookTest is OloBase {
                 OloOps.tagW(c, OloOps.takeW(true, 1 * LOT, modes[i]))
             );
         }
-        // takeThenRest's: bits 2-3 mean nothing, and it takes no quote mode (bit 1) and no fill-or-kill (bit 7)
-        uint8[4] memory restModes = [uint8(0x02), 0x04, 0x08, 0x80];
+        // takeThenRest's: it takes no quote mode (bit 1) and no fill-or-kill (bit 7)
+        uint8[2] memory restModes = [uint8(0x02), 0x80];
         for (uint256 i; i < restModes.length; ++i) {
             vm.prank(taker);
             vm.expectRevert(IOloBookBase.BadFlags.selector);
@@ -1505,7 +1515,7 @@ contract OloBookTest is OloBase {
         }
         vm.prank(a);
         vm.expectRevert(IOloBookBase.BadFlags.selector);
-        book.multicall(0x08, _mc(OloOps.place(0, T + 1, false, 5 * LOT, pos)));
+        book.multicall(0x10, _mc(OloOps.place(0, T + 1, false, 5 * LOT, pos)));
         // a PLACE op's side byte bits 1-3 mean nothing either
         uint8[3] memory sides = [uint8(0x02), 0x04, 0x08];
         for (uint256 i; i < sides.length; ++i) {
@@ -1924,16 +1934,16 @@ contract OloBookTest is OloBase {
         }
     }
 
-    /// An owner's account holds at most 2^128 - 1, its word's amount field: a credit past it reverts AmountOverflow
-    /// rather than carry into the word's unused bits, where the balance would read as what is left below 2^128. A
-    /// deposit onto a full account reverts. The fee pot holds up to 2^255 - 1: a pot at
-    /// 2^128 - 1 takes a settle's part and reads whole, and only a pot at 2^255 - 1 refuses one: a claim (the split in
-    /// _splitFee) and a modify (the split inline).
-    function test_amounts_stop_at_2_128() public {
+    /// An account holds at most 2^255 - 1, its word's amount field, an owner's and the fee pot alike (the pot since
+    /// 2026-11-03; an owner's since 2026-11-22, 2^128 - 1 before): a credit past it reverts AmountOverflow
+    /// rather than carry into USED. A deposit onto a full account reverts. An owner's account and the pot at 2^128 - 1
+    /// each take a settle's credit and read whole, and only an account at 2^255 - 1 refuses one: the maker's proceeds
+    /// of a claim, the pot's part of a claim (the split in _splitFee) and of a modify (the split inline).
+    function test_amounts_stop_at_2_255() public {
         address a = _maker();
-        base.mint(a, type(uint128).max);
+        base.mint(a, AccountLib.AMOUNT_MASK - 1e24 + 1); // a wei left in the wallet for the deposit refused below
         vm.startPrank(a);
-        book.deposit(address(base), type(uint128).max - 1e24); // on top of the maker's 1e24
+        book.deposit(address(base), AccountLib.AMOUNT_MASK - 1e24); // on top of the maker's 1e24: full
         vm.expectRevert(IOloBookBase.AmountOverflow.selector);
         book.deposit(address(base), 1);
         vm.stopPrank();
@@ -1949,14 +1959,29 @@ contract OloBookTest is OloBase {
             OloOps.tagW(c, OloOps.takeW(true, 15 * LOT, 0))
         );
         uint256 fee = 5 * _lq(T + 1) * 50 / 1e6; // 250: an order's fee, floored
+        uint256 proceeds = 5 * _lq(T + 1); // an order's quote, at T + 1 whole
         bytes32 pot = _slotRead(abi.encodeCall(book.balanceOf, (quoteId, address(0))));
+        bytes32 eQuote = _slotRead(abi.encodeCall(book.balanceOf, (quoteId, e)));
         vm.store(address(book), pot, bytes32(AccountLib.USED | type(uint128).max));
+        vm.store(address(book), eQuote, bytes32(AccountLib.USED | type(uint128).max));
         assertEq(_pot(quote), type(uint128).max);
         vm.prank(e);
         book.claim(OloOps.key(c), OloOps.tagW(c, OloOps.posW(posOf[e], 0)));
-        assertEq(_pot(quote), uint256(type(uint128).max) + fee, "the pot past an account's cap, read whole");
-        vm.store(address(book), pot, bytes32(AccountLib.USED | AccountLib.POT_MASK));
-        assertEq(_pot(quote), AccountLib.POT_MASK);
+        assertEq(_pot(quote), uint256(type(uint128).max) + fee, "the pot past 2^128 - 1, read whole");
+        assertEq(
+            _bal(e, quote), uint256(type(uint128).max) + proceeds, "the maker's account past 2^128 - 1, read whole"
+        );
+        // the maker's own account full: its proceeds are refused
+        bytes32 bQuote = _slotRead(abi.encodeCall(book.balanceOf, (quoteId, b)));
+        vm.store(address(book), bQuote, bytes32(AccountLib.USED | AccountLib.AMOUNT_MASK));
+        assertEq(_bal(b, quote), AccountLib.AMOUNT_MASK);
+        vm.prank(b);
+        vm.expectRevert(IOloBookBase.AmountOverflow.selector);
+        book.claim(OloOps.key(c), OloOps.tagW(c, OloOps.posW(posOf[b], 0)));
+        vm.store(address(book), bQuote, bytes32(AccountLib.USED));
+        // the pot full: its part is refused
+        vm.store(address(book), pot, bytes32(AccountLib.USED | AccountLib.AMOUNT_MASK));
+        assertEq(_pot(quote), AccountLib.AMOUNT_MASK);
         vm.prank(b);
         vm.expectRevert(IOloBookBase.AmountOverflow.selector);
         book.claim(OloOps.key(c), OloOps.tagW(c, OloOps.posW(posOf[b], 0)));

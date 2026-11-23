@@ -111,10 +111,10 @@ contract SentinelHandler is Test {
     function cancel(uint256 i, bool byGuardian) external {
         if (open.length == 0) return;
         i %= open.length;
-        bytes32[] memory keys = new bytes32[](1);
-        keys[0] = sentinel.keyOf(open[i]);
+        bytes[] memory one = new bytes[](1);
+        one[0] = open[i];
         vm.prank(byGuardian ? guardian : address(this));
-        try sentinel.cancel(keys) {
+        try sentinel.cancel(one) {
             _drop(i);
         } catch {}
     }

@@ -109,7 +109,7 @@ abstract contract OloBookTakes is OloBookBatches {
         bool buyBase;
         uint256 amount; // as asked: base wei, or quote wei in quote mode (TAKE_QUOTE)
         uint256 maxLeft; // fill-or-kill's tolerance, in the amount's unit
-        uint8 mode;
+        uint256 mode; // the params' mode byte (113-120); `takeAndPay` adds TAKE_PAY and its recipient above it
         bytes fills; // the Take event's fills: per segment that filled, kind 1 | length 3 | its records
         uint256 out; // the fills' write offset: the bytes written so far
         uint256 seg; // the open segment's header offset in the fills
@@ -140,6 +140,28 @@ abstract contract OloBookTakes is OloBookBatches {
 
     /// @dev Fill-or-kill: revert when what is left is more than the params' maxLeft. `take` only.
     uint8 internal constant TAKE_FOK = 0x80;
+
+    /// @dev What the taker pays from the account first, the rest from the wallet (SettleFlags.AUTO, the same bit); what
+    /// it receives to the account, or with WALLET to the wallet. `take`, `takeAndPay` and `takeThenRest`.
+    uint8 internal constant TAKE_AUTO = 0x04;
+
+    /// @dev What the wallet pays is paid by the caller's callback (SettleFlags.CALLBACK, the same bit): IOloPayCallback.
+    /// `take`, `takeAndPay` and `takeThenRest`.
+    uint8 internal constant TAKE_CALLBACK = 0x08;
+
+    /// @dev The mode bits that say how a take settles.
+    uint8 internal constant TAKE_SETTLE = TAKE_WALLET | TAKE_AUTO | TAKE_CALLBACK;
+
+    /// @dev Above the mode byte, so no params word carries it: `takeAndPay` marks its walk with it, and the settle sends
+    /// what the taker receives to the recipient at TAKE_TO.
+    uint256 internal constant TAKE_PAY = 0x100;
+
+    /// @dev Where a walk marked TAKE_PAY carries `takeAndPay`'s recipient in its mode word: bits 96-255, a wallet, or 0
+    /// for the caller's account. The walk is in memory, so the recipient costs no storage and no stack slot.
+    uint256 internal constant TAKE_TO = 96;
+
+    /// @dev The mode word's bits the settle reads: the settle bits, TAKE_PAY and the recipient.
+    uint256 internal constant TAKE_SETTLE_WORD = (uint256(type(uint160).max) << TAKE_TO) | TAKE_PAY | TAKE_SETTLE;
 
     uint256 internal constant PPM = 1_000_000;
 
@@ -204,12 +226,48 @@ abstract contract OloBookTakes is OloBookBatches {
 
     uint256 private constant BATCH_FILL_UNITS = 208;
 
-    /// @notice A take over a segmented list of pool positions and batch groups: its mode checked (WALLET, QUOTE and FOK
-    /// mean something here), the fills, then their settlement.
+    /// @notice A take over a segmented list of pool positions and batch groups: its mode checked (the settle bits,
+    /// QUOTE and FOK mean something here; the check reads the mode byte, so `takeAndPay`'s TAKE_PAY above it passes),
+    /// the fills, then their settlement.
     function _take(Walk memory walk, bytes calldata list) internal returns (uint256 baseAmount, uint256 quoteAmount) {
-        if (walk.mode & ~(TAKE_WALLET | TAKE_QUOTE | TAKE_FOK) != 0) revert BadFlags();
+        if (walk.mode & ~(TAKE_SETTLE | TAKE_QUOTE | TAKE_FOK) != 0) revert BadFlags();
         _takeFills(walk, list);
         return _finishTake(walk, 0);
+    }
+
+    /// @notice A take's mode bits as SettleFlags: WALLET (mode bit 0x01) at SettleFlags.WALLET, AUTO and CALLBACK at
+    /// their own bits.
+    function _settleFlagsOf(uint256 mode) internal pure returns (uint256) {
+        return (mode & (TAKE_AUTO | TAKE_CALLBACK)) | ((mode & TAKE_WALLET) << 1);
+    }
+
+    /// @notice The taker's side, `amountIn` from `keyIn`, `amountOut` to `keyOut`, by `settle`: the take's settle bits
+    /// (WALLET 0x01, AUTO, CALLBACK), TAKE_PAY and its recipient (bits 96-255). A plain take's two shapes keep the paths they had, the accounts (no
+    /// bits) and the wallet (WALLET alone); every other is `_settleAny`'s.
+    function _settleTake(uint256 settle, uint256 keyIn, uint256 amountIn, uint256 keyOut, uint256 amountOut) internal {
+        if (settle == 0) {
+            _debit(keyIn, amountIn);
+            _credit(keyOut, amountOut);
+            return;
+        }
+        if (settle != TAKE_WALLET) return _settleAny(settle, keyIn, amountIn, keyOut, amountOut);
+        _pull(tokenAddr[keyIn], msg.sender, amountIn);
+        _push(tokenAddr[keyOut], msg.sender, amountOut);
+    }
+
+    /// @notice `_settleTake`'s other shapes: `amountIn` taken as `_fund` takes it (the account, the wallet, AUTO's
+    /// account then wallet, CALLBACK's callback), then `amountOut`, with TAKE_PAY, to the recipient at TAKE_TO (0:
+    /// credited to `keyOut`; else pushed there), and without it to the wallet with WALLET, else credited. Every pull
+    /// comes before the push.
+    function _settleAny(uint256 settle, uint256 keyIn, uint256 amountIn, uint256 keyOut, uint256 amountOut) internal {
+        address to = settle & TAKE_PAY != 0
+            ? address(uint160(settle >> TAKE_TO))
+            : (settle & TAKE_WALLET != 0 ? msg.sender : address(0));
+        settle &= TAKE_SETTLE;
+        if (settle == 0) _debit(keyIn, amountIn);
+        else _fund(keyIn, amountIn, _settleFlagsOf(settle));
+        if (to == address(0)) _credit(keyOut, amountOut);
+        else _push(tokenAddr[keyOut], to, amountOut);
     }
 
     /// @notice The fills of a take, its mode checked by the entry: the walk. `_finishTake` settles them; `takeThenRest`
@@ -323,7 +381,10 @@ abstract contract OloBookTakes is OloBookBatches {
     /// lowest decade met so far (`low`): a fill in a higher decade adds amount x mantissa x 10^(d - low), one in a
     /// lower decade first scales the sum up by 10^(low - d). The first fill sets the sum and its decade. Bounds
     /// (OloBookTakes' note 3): amount x mantissa is below 2^132, and here the sum is held below 2^235 (SUM_LIMIT;
-    /// AmountOverflow past it).
+    /// AmountOverflow past it). Each multiply is guarded against the quotient floor(2^235 / f) with `>`: a factor at
+    /// most the quotient gives a product below 2^235 (2^235 is a multiple of no 10^k, k >= 1, so the product falls
+    /// short of it), and the last check decides on the exact sum, so a sum below 2^235 is never refused
+    /// (a guard with `>=` refused the quotient itself, a window of at most 0.39% below the limit).
     function _accrue(uint256 sum, uint256 low, uint256 amount, uint256 tick) internal pure returns (uint256, uint256) {
         unchecked {
             uint256 decade = PriceGrid.decadeOf(tick);
@@ -331,12 +392,12 @@ abstract contract OloBookTakes is OloBookBatches {
             if (sum == 0) return (v, decade); // the first fill (a fill adds at least 100_000)
             if (decade > low) {
                 uint256 f = OloMath.pow10(decade - low); // at most 10^69: fills are at makers' decades, 4 .. 73
-                if (v >= SUM_LIMIT / f) revert AmountOverflow();
-                sum += v * f; // below 2^236 + 2^235: v x f < 2^235, the sum below 2^236
+                if (v > SUM_LIMIT / f) revert AmountOverflow();
+                sum += v * f; // below 2^236 + 2^235: v x f <= floor(2^235 / f) x f < 2^235, the sum below 2^236
             } else {
                 uint256 f = OloMath.pow10(low - decade);
-                if (sum >= SUM_LIMIT / f) revert AmountOverflow();
-                sum = sum * f + v; // below 2^235 + 2^132
+                if (sum > SUM_LIMIT / f) revert AmountOverflow();
+                sum = sum * f + v; // below 2^235 + 2^132: sum x f <= floor(2^235 / f) x f < 2^235
                 low = decade;
             }
             if (sum >= SUM_LIMIT) revert AmountOverflow();
@@ -420,8 +481,8 @@ abstract contract OloBookTakes is OloBookBatches {
                 uint256 scaled = 0;
                 if (sum != 0) {
                     uint256 f = OloMath.pow10(low - decade);
-                    if (sum >= SUM_LIMIT / f) revert AmountOverflow(); // as `_accrue` would
-                    scaled = sum * f; // below 2^235
+                    if (sum > SUM_LIMIT / f) revert AmountOverflow(); // as `_accrue` would
+                    scaled = sum * f; // below 2^235: at most floor(2^235 / f) x f
                 }
                 uint256 cap = _quoteCap(walk, decade);
                 room = (cap - scaled) / perUnit; // cap(d) >= cap(low) x 10^(low - d) >= scaled
@@ -448,12 +509,14 @@ abstract contract OloBookTakes is OloBookBatches {
             if (escrow != 0) {
                 uint256 keys = _acctKeys(walk.c);
                 uint256 keyIn = walk.buyBase ? _quoteKey(keys) : _baseKey(keys);
-                if (walk.mode & TAKE_WALLET == 0) _debit(keyIn, escrow);
-                else _pull(tokenAddr[keyIn], msg.sender, escrow);
+                uint256 escrowSettle = walk.mode & TAKE_SETTLE;
+                if (escrowSettle == 0) _debit(keyIn, escrow);
+                else if (escrowSettle == TAKE_WALLET) _pull(tokenAddr[keyIn], msg.sender, escrow);
+                else _fund(keyIn, escrow, _settleFlagsOf(escrowSettle));
             }
             return (0, 0);
         }
-        uint8 settlement = walk.mode & TAKE_WALLET;
+        uint256 settle = walk.mode & TAKE_SETTLE_WORD;
         uint256 quote;
         uint256 fee;
         unchecked {
@@ -493,9 +556,9 @@ abstract contract OloBookTakes is OloBookBatches {
         // the escrow joins what the taker pays (no overflow: the escrow is below 2^235, the amounts checked)
         uint256 acctKeys = _acctKeys(walk.c);
         if (walk.buyBase) {
-            _settle(settlement, _quoteKey(acctKeys), quoteAmount + escrow, _baseKey(acctKeys), baseAmount);
+            _settleTake(settle, _quoteKey(acctKeys), quoteAmount + escrow, _baseKey(acctKeys), baseAmount);
         } else {
-            _settle(settlement, _baseKey(acctKeys), baseAmount + escrow, _quoteKey(acctKeys), quoteAmount);
+            _settleTake(settle, _baseKey(acctKeys), baseAmount + escrow, _quoteKey(acctKeys), quoteAmount);
         }
         // packed: buyBase 0 | the fills' count 8-; the fills trimmed to what the walk wrote
         uint256 packed = (walk.buyBase ? 1 : 0) | (walk.count << 8);

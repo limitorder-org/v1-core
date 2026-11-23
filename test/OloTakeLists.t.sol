@@ -143,4 +143,41 @@ contract OloTakeListsTest is OloBase {
         assertEq(b, 3 * LOT + 1, "the dust and the real bid");
         assertEq(q, 3 * LOT + 1 - 151, "quote less the fee: ceil(3,000,001 x 50 / 1e6) = 151");
     }
+
+    /// A dust fill after a real one can refuse a sell too: the fills sum before the one
+    /// rounding, so a dust fill can raise ceil(Q f) without raising floor(Q). At 50% and minQuote 0, bid 1 of 3e9 base
+    /// wei at P = 1e-9 and bid 2 of 1e9 at P = 5e-10, and a sell of 3e9 naming both: bid 1 fills it alone and pays 1
+    /// (floor 3 less ceil(1.5) = 2). Bid 1's maker shrinks it to 2e9 before the sell lands, and the sell fills 2 + 0.5
+    /// quote wei, floor 2 against a fee of ceil(1.25) = 2: refused; without bid 2 in its list it pays 1 again. Only a
+    /// sell worth less than 2 / (1 - f) quote wei (4 here) can be refused so, and it forgoes at most 1 quote wei: docs
+    /// only ("Known issues").
+    function test_a_spare_dust_fill_refuses_a_small_sell() public {
+        MarketWord mc = book.configOf(book.listMarketQuote(address(base), address(quote), 500_000, 6, 0, 0));
+        uint256 t1 = 26_100_000; // decade 29, mantissa 100,000: P = 1e-9
+        uint256 t2 = 25_600_000; // decade 28, mantissa 500,000: P = 5e-10
+        address mk = _maker();
+        uint32 p1 = _pos();
+        uint32 p2 = _pos();
+        vm.startPrank(mk);
+        book.place(OloOps.key(mc), OloOps.placeW(true, t1, 3e9, p1, 0));
+        book.place(OloOps.key(mc), OloOps.placeW(true, t2, 1e9, p2, 0));
+        vm.stopPrank();
+        uint256 sell = OloOps.tagW(mc, OloOps.takeW(false, 3e9, OloOps.WALLET));
+        bytes memory both = OloOps.poolList(bytes.concat(OloOps.poolEntry(p1, t1), OloOps.poolEntry(p2, t2)));
+        uint256 snap = vm.snapshotState();
+        vm.prank(taker);
+        (uint256 b, uint256 q) = book.take(OloOps.key(mc), both, sell);
+        assertEq(b, 3e9, "bid 1 alone");
+        assertEq(q, 1, "floor 3 less ceil(1.5)");
+        vm.revertToState(snap);
+        vm.prank(mk);
+        book.modify(OloOps.key(mc), OloOps.tagW(mc, OloOps.modifyW(p1, t1, 2e9, 0)));
+        vm.prank(taker);
+        vm.expectRevert(IOloBookBase.SellBelowFee.selector);
+        book.take(OloOps.key(mc), both, sell);
+        vm.prank(taker);
+        (b, q) = book.take(OloOps.key(mc), OloOps.poolList(OloOps.poolEntry(p1, t1)), sell);
+        assertEq(b, 2e9, "bid 1's 2e9 alone");
+        assertEq(q, 1, "floor 2 less ceil(1)");
+    }
 }

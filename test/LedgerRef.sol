@@ -12,7 +12,7 @@ import {SettleFlags} from "../src/libraries/Flags.sol";
 /// pushes); without flags it is `moveAccount` alone.
 library LedgerRef {
     uint256 internal constant TOKENS = 4;
-    uint256 internal constant AMOUNT_MASK = (1 << 128) - 1;
+    uint256 internal constant AMOUNT_MASK = (1 << 255) - 1;
 
     /// One account's flows: `key` the token id; `maker` the orders' net flow (escrows negative, refunds and proceeds
     /// positive); `credit` the account's own flow (a DEPOSIT +, a WITHDRAW -); `wallet` the wallet's (a DEPOSIT -,

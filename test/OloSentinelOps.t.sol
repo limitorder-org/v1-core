@@ -36,7 +36,7 @@ contract OloSentinelOpsTest is OloSentinelBase {
         bad[4] = abi.encodeCall(IOloSentinel.schedule, (_one(_fee(m, 60))));
         bad[5] = abi.encodeCall(IOloSentinel.acceptAdmin, ());
         bad[6] = abi.encodeCall(IOloSentinel.acceptBookOwnership, ());
-        bad[7] = abi.encodeCall(IOloSentinel.cancel, (_keys(bytes32(0))));
+        bad[7] = abi.encodeCall(IOloSentinel.cancel, (_one(_fee(m, 60))));
         bad[8] = abi.encodeCall(
             IOloBookExt.listMarketQuoteProprietary, (address(base), address(quote), 60, 6, 1, 0, address(1))
         );
@@ -287,9 +287,8 @@ contract OloSentinelOpsTest is OloSentinelBase {
             vm.prank(ADMIN);
             vm.expectRevert(IOloSentinel.BadDelay.selector);
             sentinel.execute(_one(bad[i]));
-            bytes32 key = sentinel.keyOf(bad[i]);
             vm.prank(ADMIN);
-            sentinel.cancel(_keys(key));
+            sentinel.cancel(_one(bad[i]));
         }
         _scheduleAndRun(_delay(30 days));
         assertEq(sentinel.delay(), 30 days);
@@ -393,13 +392,11 @@ contract OloSentinelOpsTest is OloSentinelBase {
         uint256 t0 = vm.getBlockTimestamp();
         vm.prank(ADMIN);
         sentinel.schedule(_two(_bookOwner(thief), _guardian(thief)));
-        bytes32 ownerKey = sentinel.keyOf(_bookOwner(thief));
-        bytes32 guardianKey = sentinel.keyOf(_guardian(thief));
         vm.prank(GUARDIAN);
-        sentinel.cancel(_keys(ownerKey));
+        sentinel.cancel(_one(_bookOwner(thief)));
         vm.prank(GUARDIAN);
         vm.expectRevert(IOloSentinel.NotCanceller.selector);
-        sentinel.cancel(_keys(guardianKey));
+        sentinel.cancel(_one(_guardian(thief)));
         vm.warp(t0 + DAY);
         _execute(_guardian(thief));
         assertEq(sentinel.guardian(), thief);
@@ -424,7 +421,7 @@ contract OloSentinelOpsTest is OloSentinelBase {
         vm.expectEmit(address(sentinel));
         emit IOloSentinel.Cancelled(key, GUARDIAN);
         vm.prank(GUARDIAN);
-        sentinel.cancel(_keys(key));
+        sentinel.cancel(_one(op));
         eta = _schedule(_delay(2 days));
         _schedule(_guardian(address(0)));
         _schedule(_admin(address(0xAD32)));

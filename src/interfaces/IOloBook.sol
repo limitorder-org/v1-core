@@ -44,12 +44,16 @@ import {MarketWord} from "./MarketWord.sol";
 /// multicall asks at the first PLACE or MODIFY of each run of its ops in the market, once its header word is found
 /// current (a PLACE's tick and size are checked before that). A cancel, a claim, a batch cancel or claim and a
 /// multicall's CANCEL and CLAIM never ask. Every entry takes its scalars in one packed word `params`, laid out in the
-/// entry's documentation. Each owner has one account of each token, holding up to 2^128 - 1; a market entry moves the
-/// caller's accounts of the market's two tokens, and one whose proceeds would put an account past that reverts
-/// AmountOverflow, so it is settled through the wallet (WALLET). The fee pot holds up to 2^255 - 1, so a fill's fee is
-/// never too large to settle. `flags` in `params` are SettleFlags (WALLET 0x02, AUTO 0x04); `place`'s flags bits 4-7
-/// also ask for up to 15 probes: when the named position is busy the next ones are tried in turn and the order lands on
-/// the first free one.
+/// entry's documentation. Each owner has one account of each token, holding up to 2^255 - 1, as the fee pot does; a
+/// market entry moves the caller's accounts of the market's two tokens, and no one settle's proceeds or fee is too
+/// large for an account. `flags` in `params` are SettleFlags (WALLET 0x02, AUTO 0x04, CALLBACK 0x08); `place`'s
+/// flags bits 4-7 also ask for up to 15 probes: when the named position is busy the next ones are tried in turn and the
+/// order lands on the first free one. With CALLBACK, what an entry would pull from the caller's wallet (WALLET's or
+/// AUTO's pulls, and a multicall's DEPOSIT ops, which pull whatever the flags) it asks of the caller instead, by IOloPayCallback, under the lock, and the contract's balance must grow
+/// by exactly that: a contract that acts for a wallet (a router, a broker) has that wallet's tokens moved straight in,
+/// never holding them itself. The contract still pulls from nobody but its caller, and pays only the caller, or the
+/// wallet a `withdrawTo`, a `takeAndPay` or an `IOloBookRelease.settlePositionToAddress` names out of the caller's own
+/// account, take or order.
 interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// @notice The extension the OLO EVM contract forwards its listing, admin and pre-warming entries to
     function ext() external view returns (address);
@@ -60,7 +64,7 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
 
     /// @notice Credits the caller's account of a token from the caller's wallet
     /// @param token A token a listing registered
-    /// @param amount The amount, 1 to 2^128 - 1 (the most an account holds)
+    /// @param amount The amount, 1 to 2^255 - 1 (the most an account holds)
     function deposit(address token, uint256 amount) external;
 
     /// @notice Pays from the caller's account of a token to the caller's wallet
@@ -110,7 +114,8 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// rests by `place`). Keeping the tick and the open amount is NoChange when the order has no fills to pay;
     /// with fills the modify pays them, as a claim does, and the order rests on with the escrow it holds (no escrow
     /// moves, so no rounding of a bid's), so a take that brings an order down to the size its maker is modifying it to
-    /// does not revert the maker's call.
+    /// does not revert the maker's call. A kept order is checked as any rest is (a maker's tick, minQuote at it): a take
+    /// can leave an order worth less than minQuote, and its fills are then paid by `claim` (SizeOutOfRange here).
     /// @param k The market's key K, as `cancel`'s
     /// @param params pos 0-31 | newTick 32-57 (a maker's tick) | newAmount 58-169 (base wei, stored as its own units
     /// and q) | flags 170-177 | the order's version's tag 206-255
@@ -152,8 +157,11 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// @param k The market's key K, as `cancel`'s
     /// @param params buyBase 0 | amount 1-112 | mode 113-120 | maxLeft 121-197 | the version's tag 206-255 (as a
     /// cancel's). mode bit 0 (0x01) settles through the
-    /// wallet (else the caller's accounts); bit 1 (0x02) is quote mode: `amount` is quote wei (else base wei); bit 7
-    /// (0x80) is fill-or-kill: the take reverts FokNotFilled when what is left of the amount, in its unit, is more than
+    /// wallet (else the caller's accounts); bit 1 (0x02) is quote mode: `amount` is quote wei (else base wei); bit 2
+    /// (0x04) is AUTO: what the taker pays comes from its account as far as it reaches and the rest from the wallet,
+    /// and what it receives goes to the account (to the wallet with bit 0 too); bit 3 (0x08) is CALLBACK: what the
+    /// wallet pays the caller pays by IOloPayCallback; bit 7 (0x80) is fill-or-kill: the take reverts FokNotFilled when
+    /// what is left of the amount, in its unit, is more than
     /// maxLeft (0: all of it must fill). What is left is the base not filled in base mode, and in quote mode the amount
     /// less what a buy pays or a sell receives. maxLeft is 77 bits, at most 2^77 - 1 (about 1.51e23) in the amount's
     /// unit: a caller whose tolerance is larger (1% of 1e27 wei is 1e25) leaves fill-or-kill off and checks the
@@ -163,6 +171,26 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// @return baseAmount The base received (a buy) or paid (a sell)
     /// @return quoteAmount The quote paid with the fee (a buy) or received less it (a sell)
     function take(MarketWord k, bytes calldata list, uint256 params)
+        external
+        returns (uint256 baseAmount, uint256 quoteAmount);
+
+    /// @notice `take`, with where the taker's proceeds go chosen apart from where its payment comes from: the fills,
+    /// the fee, fill-or-kill and the payment (the caller's account, its wallet, AUTO, CALLBACK) as `take`'s, then the
+    /// base a buy receives or the quote a sell receives transferred to `to`, or credited to the caller's account when
+    /// `to` is 0, whatever WALLET says. The caller is the taker (a proprietary market's policy is asked about the
+    /// caller, the Take event names it), and only its own account and wallet pay. With WALLET and CALLBACK (mode
+    /// 0x09) it is the swap of a contract that pays from a third party's wallet: the input comes in by the caller's
+    /// callback and the output goes straight to `to` (or, `to` 0, into the caller's account for its next take), the
+    /// caller's wallet holding neither. Always under the lock.
+    /// @param k The market's key K, as `take`'s
+    /// @param list The orders to fill, as `take`'s
+    /// @param params As `take`'s; mode bit 0 (WALLET) only says where the input comes from, as AUTO does
+    /// @param to The wallet paid, or 0 for the caller's account; not the contract (BadAddress, `withdrawTo`'s rule)
+    /// @return baseAmount The base paid out to `to` (a buy) or the caller paid (a sell), as the take settled it: a token
+    /// that charges on transfer delivers `to` less, so a caller bounding what `to` receives measures `to`'s balance
+    /// @return quoteAmount The quote the caller paid with the fee (a buy) or paid out to `to` less it (a sell), as the
+    /// take settled it (the same holds)
+    function takeAndPay(MarketWord k, bytes calldata list, uint256 params, address to)
         external
         returns (uint256 baseAmount, uint256 quoteAmount);
 
@@ -189,9 +217,10 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// take it as `take` does
     /// @param list The orders to fill, as `take`'s
     /// @param params buyBase 0 | amount 1-112 (base wei) | mode 113-120 | limitTick 121-146 | pos 147-178 | the fills'
-    /// version's tag 206-255; mode bit 0 settles through the wallet, bits 4-6 are the rest's probes; quote mode,
-    /// fill-or-kill and the other bits are BadFlags; bits 179-205 are not read (the walk reads 121-197 as a take's
-    /// maxLeft, which takeThenRest never uses)
+    /// version's tag 206-255; mode bit 0 settles through the wallet, bits 2 and 3 are AUTO and CALLBACK as `take`'s
+    /// (the fills and the rest's escrow paid together), bits 4-6 are the rest's probes; quote mode, fill-or-kill and
+    /// the other bits are BadFlags; bits 179-205 are not read (the walk reads 121-197 as a take's maxLeft, which
+    /// takeThenRest never uses)
     /// @return baseAmount The fills' base received (a buy) or paid (a sell)
     /// @return quoteAmount The fills' quote paid with the fee (a buy) or received less it (a sell); the rest's escrow
     /// apart
@@ -219,8 +248,10 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// other side turns it: it is settled on its old side (its fills paid, its open amount refunded) and its order
     /// escrowed on the new one, a changed order even at the same tick and amount. The others are untouched. An order
     /// equal to the sub-order's tick, open amount and side reverts NoChange when the sub-order has no fills to pay
-    /// (with fills it rests again and they are paid, as a claim pays them, and no escrow moves for it); an empty
-    /// index's zero order reverts NoChange whatever its side. An earlier encoding had a slot side S (params bit 3) and
+    /// (with fills it rests again and they are paid, as a claim pays them, and no escrow moves for it, but it is
+    /// checked as any order rested: one a take left worth less than minQuote reverts the whole modify SizeOutOfRange, so
+    /// a requote names only the sub-orders that change and a claim pays that one's fills); an empty index's zero order
+    /// reverts NoChange whatever its side. An earlier encoding had a slot side S (params bit 3) and
     /// these bits as flips against it, read by a modify against the S stored: an encoder of that rule must not call
     /// this contract, as the deployment decides the rule (bit 3 set is BadBatch, which refuses its bids, but its modify
     /// of bit 3 clear is read as sides here). kind 3, cancel: each live sub-order the mask names is settled and emptied
@@ -265,13 +296,14 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// probes past busy
     /// positions is logged with pos rewritten to the position it landed in. CANCEL 0x02 and CLAIM 0x03: c u8 | pos u32
     /// (6 bytes). MODIFY 0x04: c u8 | pos u32 | newTick u32 | newAmount u112 (24 bytes). DEPOSIT 0x05 and WITHDRAW
-    /// 0x06: tokenId u32 | amount u128 (21 bytes).
+    /// 0x06: tokenId u32 | amount u128 (21 bytes): the amount moves between the wallet and the account whatever
+    /// `settle` says, so a DEPOSIT pulls from the wallet even with neither WALLET nor AUTO (netted per token with the
+    /// stream's other wallet flows; by the caller's callback with CALLBACK).
     /// @param settle How the net amounts settle (SettleFlags)
     /// @param data The header and the ops
     function multicall(uint8 settle, bytes calldata data) external;
 
-    /// @notice The balance of an account: an owner's holds up to 2^128 - 1; owner 0's account of a token is the
-    /// protocol's fee pot and holds up to 2^255 - 1
+    /// @notice The balance of an account, up to 2^255 - 1; owner 0's account of a token is the protocol's fee pot
     /// @param id The token's registry id, below 2^32 (UnknownToken otherwise: a larger id would read another owner's
     /// account)
     /// @param owner The account's owner

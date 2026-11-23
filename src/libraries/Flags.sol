@@ -11,5 +11,10 @@ library SettleFlags {
     /// @notice Escrow is funded from the caller's account first and the shortfall is pulled from the wallet; refunds
     /// and proceeds still go to the account unless WALLET is set too.
     uint8 internal constant AUTO = 0x04;
-    uint8 internal constant MASK = WALLET | AUTO;
+    /// @notice What the wallet pays (WALLET's or AUTO's pulls, and a multicall's DEPOSIT ops) the caller pays by
+    /// callback instead of `transferFrom`: the OLO EVM contract calls `IOloPayCallback.oloPayCallback` on the caller,
+    /// which moves the amount in, and checks that its balance grew by exactly that. With neither WALLET nor AUTO only a
+    /// multicall's DEPOSIT ops pull (a DEPOSIT pulls whatever the flags), so elsewhere the bit changes nothing.
+    uint8 internal constant CALLBACK = 0x08;
+    uint8 internal constant MASK = WALLET | AUTO | CALLBACK;
 }

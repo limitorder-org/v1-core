@@ -4,8 +4,9 @@ pragma solidity 0.8.38;
 
 import {OloBookBase} from "./base/OloBookBase.sol";
 import {IOloBookExt} from "./interfaces/IOloBookExt.sol";
+import {IOloBookRelease} from "./interfaces/IOloBookRelease.sol";
 import {IOloFlashCallback} from "./interfaces/IOloFlashCallback.sol";
-import {AccountLib, OloSlots, PoolLib} from "./OloTypes.sol";
+import {AccountLib, BatchLib, OloSlots, PoolLib, PoolWord, SET_USED} from "./OloTypes.sol";
 import {PriceGrid} from "./libraries/PriceGrid.sol";
 import {SafeTransfer} from "./libraries/SafeTransfer.sol";
 import {
@@ -30,7 +31,7 @@ using MarketLib for MarketWord;
 /// harmlessly; collectFees(address(0)) sends any native coin forced into it to its fee recipient, which is zero; and
 /// flash finds no token in its own registry (unless one was listed there) and would call back from its own address,
 /// which a callback that checks the OLO EVM contract's refuses.
-contract OloBookExt is IOloBookExt, OloBookBase {
+contract OloBookExt is IOloBookExt, IOloBookRelease, OloBookBase {
     // ------------------------------------------------------------------- admin
     // Every entry that writes checks the reentrancy lock, so none runs inside another call's token transfer.
 
@@ -226,7 +227,7 @@ contract OloBookExt is IOloBookExt, OloBookBase {
             uint256 id = tokenId[token];
             if (id == 0) revert UnknownToken();
             uint256 pot = OloSlots.potKey(id);
-            amount = AccountLib.potOf(_accounts[pot]);
+            amount = AccountLib.amountOf(_accounts[pot]);
             _accounts[pot] = AccountLib.USED;
             _push(token, feeRecipient, amount);
         }
@@ -321,9 +322,130 @@ contract OloBookExt is IOloBookExt, OloBookBase {
         if (!c.isSet()) revert UnknownMarket();
         uint256 end = from + n;
         for (uint256 pos = from; pos < end; ++pos) {
-            uint256 slot = OloSlots.orderSlot(c, pos);
+            uint256 slot = OloSlots.warmSlot(c, pos);
             if (OloSlots.load(slot) == 0) OloSlots.store(slot, PoolLib.USED);
         }
         emit PoolWarmed(uint48(c.marketKey()), from, n);
+    }
+
+    // ------------------------------------------------------------------ release to a recipient
+
+    /// @dev `settlePositionToAddress`'s params bits that must be zero: the flags byte (32-39) and 41-205, every bit
+    /// between pos and the tag but cancel (40). A literal: a constant defined by an expression can change the
+    /// contract's code (`test_zero_bits` holds it to its layout, bit by bit). Any set is BadFlags but the batch bit
+    /// (205), which makes the params a batch slot's: an order's path tests no bit more than before it.
+    uint256 internal constant RELEASE_ZERO_BITS = 0x3ffffffffffffffffffffffffffffffffffffffffeff00000000;
+
+    /// @dev `settlePositionToAddress`'s cancel bit.
+    uint256 internal constant RELEASE_CANCEL = 0x10000000000;
+
+    /// @dev `settlePositionToAddress`'s batch bit (205): the params name a batch slot as `manageBatchSubs`'s do.
+    uint256 internal constant RELEASE_BATCH = 0x2000000000000000000000000000000000000000000000000000;
+
+    /// @dev A batch release's params bits that must be zero: the flags byte (20-27) and 32-204, the ticks, the sides
+    /// and the unread bits, which a cancel and a claim leave alone. A literal, as RELEASE_ZERO_BITS
+    /// (`test_batch_zero_bits` holds it, bit by bit).
+    uint256 internal constant RELEASE_BATCH_ZERO_BITS = 0x1fffffffffffffffffffffffffffffffffffffffffff0ff00000;
+
+    /// @inheritdoc IOloBookRelease
+    /// @dev Under delegatecall from the OLO EVM contract (its fallback), on its storage: `claim`'s and `cancel`'s ops,
+    /// or with the batch bit `manageBatchSubs`'s cancel and claim (`_releaseBatch`, from the zero bits' branch), then
+    /// a push of each token released. A release only credits, so it settles by pushes alone, and none of the account helpers runs (calling
+    /// them from here moved them out of line in this contract's flash and listing, 50 to 60 gas each, measured).
+    /// Called on the extension's own address, it finds no order (its storage holds none).
+    function settlePositionToAddress(MarketWord k, uint256 params, address to)
+        external
+        lock
+        returns (uint256 proceeds)
+    {
+        // a wallet: not 0 (a release kept in the account is `claim`'s and `cancel`'s), not this contract (a transfer
+        // to itself would strand the amount: `withdrawTo`'s rule)
+        if (to == address(0) || to == address(this)) revert BadAddress();
+        if (params & RELEASE_ZERO_BITS != 0) {
+            // a batch slot's params (bit 205), or BadFlags
+            if (params & RELEASE_BATCH == 0) revert BadFlags();
+            _releaseBatch(k.withTag(params), params, to);
+            return 0;
+        }
+        // the version the order rests in: the key and the tag the params carry
+        MarketWord c = k.withTag(params);
+        uint32 pos = uint32(params);
+        PoolWord word;
+        uint256 filled;
+        int256 quoteFlow;
+        int256 baseFlow;
+        uint256 market = c.marketKey();
+        uint256 slot = OloSlots.orderSlot(c, pos);
+        if (params & RELEASE_CANCEL != 0) {
+            uint256 open;
+            (word, open, filled, proceeds, quoteFlow, baseFlow) = _cancelOp(c, slot);
+            if (filled != 0) {
+                emit Claimed(msg.sender, _eventWord(market, PoolWord.unwrap(word), filled, pos), proceeds);
+            }
+            emit Cancelled(msg.sender, _eventWord(market, PoolWord.unwrap(word), open, pos));
+        } else {
+            (word, filled, proceeds, quoteFlow, baseFlow) = _claimOp(c, slot);
+            emit Claimed(msg.sender, _eventWord(market, PoolWord.unwrap(word), filled, pos), proceeds);
+        }
+        // a release credits each token (an order's proceeds and refund), never debits
+        uint256 keys = _acctKeys(c);
+        if (quoteFlow > 0) _push(tokenAddr[_quoteKey(keys)], to, uint256(quoteFlow));
+        if (baseFlow > 0) _push(tokenAddr[_baseKey(keys)], to, uint256(baseFlow));
+    }
+
+    /// @dev A batch release: `manageBatchSubs`'s cancel or claim of the caller's slot in version `c`, with
+    /// `_manageBatch`'s checks and masks for the two kinds, its walk and flows (`_slotWalk`, `_batchFlows`, the
+    /// same functions), its two words and its event; the flows pushed to `to` as an order's are, not settled on the
+    /// accounts. A cancel and a claim rest no order, so the walk reads neither the params' ticks and sides nor the
+    /// amount words (`_noAmountWords`) and notes nothing bad (`sums.bad` is set for a rested order only). Its own
+    /// pushes and an early return, measured against one push tail shared with an order's path: that cost an order's
+    /// claim and cancel +116 and +117 (via-IR's stack layout), this +20 and -20.
+    function _releaseBatch(MarketWord c, uint256 params, address to) internal {
+        uint256 kind = params & BP_KIND_MASK;
+        if (kind != BATCH_CANCEL && kind != BATCH_CLAIM) revert BadBatch();
+        uint256 mask = (params >> BP_MASK) & SUBS_MASK;
+        // a claim reads no mask: one set is refused, as every bit a cancel and a claim leave alone
+        if (params & RELEASE_BATCH_ZERO_BITS != 0 || (kind == BATCH_CLAIM && mask != 0)) revert BadFlags();
+        uint256 slotNo = uint16(params >> BP_SLOT);
+        uint256 slot = OloSlots.batchSlot(c, msg.sender, slotNo);
+        uint256 setSlot;
+        unchecked {
+            setSlot = slot + 1; // a hash: never the last slot
+        }
+        uint256 word = OloSlots.load(slot);
+        uint256 set = OloSlots.load(setSlot);
+        SlotSums memory sums;
+        sums.next = word;
+        sums.set = set | SET_USED;
+        SlotMasks memory masks;
+        uint256 acted; // for the event: the sub-orders settled (cancel), paid (claim)
+        if (kind == BATCH_CLAIM) {
+            acted = BatchLib.filledMask(word, set);
+            if (acted == 0) revert NothingToClaim();
+            masks.claim = acted;
+        } else {
+            if (mask == 0) revert BadBatch();
+            acted = mask & BatchLib.liveMask(word);
+            if (acted == 0) revert NoOrder();
+            masks.settle = acted;
+        }
+        _slotWalk(sums, c, params, _noAmountWords(), word, set, masks);
+        OloSlots.store(slot, sums.next);
+        if (sums.set != set) OloSlots.store(setSlot, sums.set);
+        emit BatchUpdated(msg.sender, _batchEventWord(c.marketKey(), kind, acted, slotNo), sums.next, sums.set);
+        (int256 quoteFlow, int256 baseFlow) = _batchFlows(c, sums);
+        // a release credits each token (the sub-orders' proceeds and refunds), never debits
+        uint256 keys = _acctKeys(c);
+        if (quoteFlow > 0) _push(tokenAddr[_quoteKey(keys)], to, uint256(quoteFlow));
+        if (baseFlow > 0) _push(tokenAddr[_baseKey(keys)], to, uint256(baseFlow));
+    }
+
+    /// @dev The amount words `_slotWalk` takes, for a batch release, which rests no order and so never reads them:
+    /// Solidity makes a calldata array only from a parameter, and this entry has none. Two words at the calldata's
+    /// end stand for them: every word read from there is zero (as `OloBookTakes._word`'s reads past the calldata are).
+    function _noAmountWords() internal pure returns (uint256[2] calldata words) {
+        assembly ("memory-safe") {
+            words := calldatasize()
+        }
     }
 }

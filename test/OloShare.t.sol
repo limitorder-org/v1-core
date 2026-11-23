@@ -454,10 +454,10 @@ contract OloShareTest is OloBase {
         assertLe(quoteLeft, oldOrder ? 2 : 1, "at most the takes' rounding");
     }
 
-    /// A fill's fee too large for an owner's account still settles: at the top tick (P =
-    /// 999,999e30 quote wei per base wei), 1e14 base wei and a 50% fee one fill's fee is about 5 x 10^49, past 2^128 -
-    /// 1. At a share of 0 the pot takes it whole, so the maker settles through the wallet (the proceeds pass an account
-    /// too), and `collectFees` pays it out.
+    /// A fill's fee past 2^128 - 1 still settles: at the top tick (P = 999,999e30 quote wei
+    /// per base wei), 1e14 base wei and a 50% fee one fill's fee is about 5 x 10^49. At a share of 0 the pot takes it
+    /// whole, and `collectFees` pays it out. The proceeds pass 2^128 - 1 too, and settle to the maker's account
+    /// (whole: an owner's account holds 2^255 - 1 since 2026-11-22) or through the wallet alike.
     function test_pot_holds_a_fee_past_an_account() public {
         MockERC20 big = new MockERC20("Big", "BIG", 18);
         uint256 top = PriceGrid.MAX_TICK;
@@ -480,11 +480,13 @@ contract OloShareTest is OloBase {
         uint256 fee = quote / 2;
         assertEq(filled, 1e14);
         assertEq(paid, quote + fee);
-        assertGt(fee, type(uint128).max, "the fee alone is past an account");
-        // the account would pass 2^128 - 1 with the proceeds: through the wallet
+        assertGt(fee, type(uint128).max, "the fee alone is past an owner's account before 2026-11-22");
+        // the proceeds to the account, past 2^128 - 1, and (the same state again) through the wallet
+        uint256 snap = vm.snapshotState();
         vm.prank(a);
-        vm.expectRevert(IOloBookBase.AmountOverflow.selector);
-        book.claim(OloOps.key(cBig), OloOps.tagW(cBig, OloOps.posW(7, 0)));
+        assertEq(book.claim(OloOps.key(cBig), OloOps.tagW(cBig, OloOps.posW(7, 0))), quote);
+        assertEq(_bal(a, big), quote, "the proceeds in the account, whole");
+        vm.revertToState(snap);
         uint256 wallet = big.balanceOf(a);
         vm.prank(a);
         uint256 proceeds = book.claim(OloOps.key(cBig), OloOps.tagW(cBig, OloOps.posW(7, 0x02)));

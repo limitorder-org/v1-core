@@ -258,9 +258,9 @@ library SlotRef {
         // version's slot (a C no market has finds an empty one)
         if (kind == POST && v == V_NONE) return (IOloBookBase.UnknownMarket.selector, sums, 0);
         if (kind > CLAIM) return (IOloBookBase.BadBatch.selector, sums, 0);
-        // the settle flags: WALLET 0x02 and AUTO 0x04 mean something, any other bit is BadFlags
+        // the settle flags: WALLET 0x02, AUTO 0x04 and CALLBACK 0x08 mean something, any other bit is BadFlags
         uint256 flags = (params >> 20) & 0xff;
-        if (flags & ~uint256(0x06) != 0) return (IOloBookBase.BadFlags.selector, sums, 0);
+        if (flags & ~uint256(0x0e) != 0) return (IOloBookBase.BadFlags.selector, sums, 0);
         bool[4] memory live;
         bool anyLive;
         for (uint256 i; i < 4; ++i) {

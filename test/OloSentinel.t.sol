@@ -173,11 +173,9 @@ contract OloSentinelTest is OloSentinelBase {
         sentinel.execute(_one(_bookOwner(address(s2))));
         (bytes32 h, uint64 e) = sentinel.pending(key);
         assertEq(uint256(h) + e, 0, "a stale op reads as none");
-        bytes32[] memory keys = new bytes32[](1);
-        keys[0] = key;
         vm.prank(GUARDIAN);
         vm.expectRevert(abi.encodeWithSelector(IOloSentinel.NotScheduled.selector, key));
-        sentinel.cancel(keys);
+        sentinel.cancel(_one(step));
         assertEq(book.configOf(m).feePpm(), 50, "the fee untouched");
         // the key is free: the step scheduled anew waits a delay from now
         vm.prank(ADMIN);
@@ -216,27 +214,37 @@ contract OloSentinelTest is OloSentinelBase {
         assertEq(sentinel.guardian(), address(0x6A3), "the guardian change ran at its eta");
     }
 
-    /// A stretch is read in whole seconds: an op scheduled in the second the sentinel takes the OLO EVM contract back,
-    /// before it does, is in the new stretch, and waits its delay there. Here the contract goes to an address and back
-    /// in one second (a sentinel successor cannot hand it back so soon: its own ops wait a delay in its stretch).
-    function test_an_op_of_the_second_a_stretch_begins_is_in_it() public {
+    /// Stretches are counted, not timed: the OLO EVM contract goes to an address and back
+    /// within one block, and the op the admin scheduled earlier in that block is stale (no run, read as none, its key
+    /// free), as an op of any earlier stretch is; an op scheduled after the takeover, in the same second, is in the new
+    /// stretch and runs a delay later. (A sentinel successor cannot hand it back so soon: its own ops wait a delay.)
+    function test_a_round_trip_in_one_block_begins_a_stretch() public {
         address y = address(0x7777);
         uint256 eta = _schedule(_bookOwner(y));
         vm.warp(eta);
         bytes memory step = _fee(m, 60);
-        uint256 stepEta = _schedule(step);
+        _schedule(step);
         _execute(_bookOwner(y));
         vm.prank(y);
         book.acceptOwnership();
         vm.prank(y);
         book.transferOwnership(address(sentinel));
         sentinel.acceptBookOwnership();
-        (bytes32 h,) = sentinel.pending(sentinel.keyOf(step));
-        assertEq(h, keccak256(step), "scheduled in the stretch's first second: in it");
-        assertEq(stepEta, block.timestamp + DAY, "a whole delay inside the stretch");
-        vm.warp(stepEta);
-        _execute(step);
-        assertEq(book.configOf(m).feePpm(), 60);
+        bytes32 key = sentinel.keyOf(step);
+        (bytes32 h, uint64 e) = sentinel.pending(key);
+        assertEq(uint256(h) + e, 0, "scheduled before the round trip: stale");
+        // the same second, after the takeover: the key is free (a live op would be KeyPending), and the new op waits a
+        // whole delay inside the new stretch
+        bytes memory next = _fee(m, 70);
+        uint256 nextEta = _schedule(next);
+        assertEq(nextEta, eta + DAY);
+        vm.warp(nextEta);
+        // the stale op's own eta has come too: it does not run
+        vm.prank(ADMIN);
+        vm.expectRevert(abi.encodeWithSelector(IOloSentinel.NotScheduled.selector, key));
+        sentinel.execute(_one(step));
+        _execute(next);
+        assertEq(book.configOf(m).feePpm(), 70);
     }
 
     /// Once the sentinel has handed the OLO EVM contract on, an op to the OLO EVM contract reverts there (NotOwner),
@@ -274,55 +282,90 @@ contract OloSentinelTest is OloSentinelBase {
 
     function test_cancel_by_admin_or_guardian() public {
         bytes32 feeKey = sentinel.keyOf(_fee(m, 60));
-        bytes32 shareKey = sentinel.keyOf(_share(m, 5000));
         vm.startPrank(ADMIN);
         sentinel.schedule(_two(_fee(m, 60), _share(m, 5000)));
         vm.stopPrank();
         vm.prank(address(0xBAD));
         vm.expectRevert(IOloSentinel.NotCanceller.selector);
-        sentinel.cancel(_keys(feeKey));
+        sentinel.cancel(_one(_fee(m, 60)));
         vm.prank(GUARDIAN);
-        sentinel.cancel(_keys(feeKey));
+        sentinel.cancel(_one(_fee(m, 60)));
         vm.prank(ADMIN);
-        sentinel.cancel(_keys(shareKey));
+        sentinel.cancel(_one(_share(m, 5000)));
         (bytes32 h, uint64 eta) = sentinel.pending(feeKey);
         assertEq(h, 0);
         assertEq(eta, 0);
         // nothing is left to cancel, or to run
         vm.prank(ADMIN);
         vm.expectRevert(abi.encodeWithSelector(IOloSentinel.NotScheduled.selector, feeKey));
-        sentinel.cancel(_keys(feeKey));
+        sentinel.cancel(_one(_fee(m, 60)));
         vm.warp(vm.getBlockTimestamp() + DAY);
         vm.prank(ADMIN);
         vm.expectRevert(abi.encodeWithSelector(IOloSentinel.NotScheduled.selector, feeKey));
         sentinel.execute(_one(_fee(m, 60)));
     }
 
+    /// A cancel names the op it stops. The guardian sends a cancel of a fee recipient X;
+    /// before it lands the admin cancels X itself and schedules Y under the same key. The guardian's cancel then finds
+    /// Y there and reverts NotScheduled, and Y stays scheduled and runs a delay after it was scheduled, not a delay
+    /// after the guardian's cancel. A cancel of Y stops Y; a cancel of an op the key never held, or of an op that does
+    /// not decode, finds nothing.
+    function test_a_cancel_of_a_replaced_op_leaves_the_replacement() public {
+        bytes memory x = _recipient(address(0xA1));
+        bytes memory y = _recipient(address(0xB2));
+        bytes32 key = sentinel.keyOf(x);
+        assertEq(sentinel.keyOf(y), key, "one key for every recipient");
+        _schedule(x);
+        vm.warp(vm.getBlockTimestamp() + 1 hours);
+        vm.prank(ADMIN);
+        sentinel.cancel(_one(x));
+        uint256 eta = _schedule(y);
+        vm.warp(vm.getBlockTimestamp() + 11 hours);
+        // the guardian's cancel of X lands
+        vm.prank(GUARDIAN);
+        vm.expectRevert(abi.encodeWithSelector(IOloSentinel.NotScheduled.selector, key));
+        sentinel.cancel(_one(x));
+        (bytes32 h, uint64 e) = sentinel.pending(key);
+        assertEq(h, keccak256(y), "Y stays scheduled");
+        assertEq(e, eta);
+        vm.warp(eta);
+        _execute(y);
+        assertEq(book.feeRecipient(), address(0xB2), "Y runs on its own eta");
+        // a cancel of the op scheduled stops it; of another op of the key, or of one that does not decode, it does not
+        _schedule(x);
+        vm.prank(GUARDIAN);
+        vm.expectRevert(abi.encodeWithSelector(IOloSentinel.NotScheduled.selector, key));
+        sentinel.cancel(_one(y));
+        vm.prank(GUARDIAN);
+        vm.expectRevert(IOloSentinel.MalformedOp.selector);
+        sentinel.cancel(_one(bytes.concat(x, bytes1(0))));
+        vm.prank(GUARDIAN);
+        sentinel.cancel(_one(x));
+        (, e) = sentinel.pending(key);
+        assertEq(e, 0, "X cancelled");
+    }
+
     /// The guardian cancels any op but a guardian change: the admin replaces a guardian gone wrong, a delay later.
     function test_guardian_cannot_cancel_a_guardian_change() public {
         address next = address(0x6A2E);
-        bytes32 key = sentinel.keyOf(_guardian(next));
         uint256 eta = _schedule(_guardian(next));
         vm.prank(GUARDIAN);
         vm.expectRevert(IOloSentinel.NotCanceller.selector);
-        sentinel.cancel(_keys(key));
-        // nor within a list of keys
+        sentinel.cancel(_one(_guardian(next)));
+        // nor within a list of ops
         _schedule(_fee(m, 60));
-        bytes32[] memory both = new bytes32[](2);
-        both[0] = sentinel.keyOf(_fee(m, 60));
-        both[1] = key;
         vm.prank(GUARDIAN);
         vm.expectRevert(IOloSentinel.NotCanceller.selector);
-        sentinel.cancel(both);
+        sentinel.cancel(_two(_fee(m, 60), _guardian(next)));
         vm.warp(eta);
         _execute(_guardian(next));
         assertEq(sentinel.guardian(), next);
         // the old guardian cancels nothing now, the new one does
         vm.prank(GUARDIAN);
         vm.expectRevert(IOloSentinel.NotCanceller.selector);
-        sentinel.cancel(_keys(both[0]));
+        sentinel.cancel(_one(_fee(m, 60)));
         vm.prank(next);
-        sentinel.cancel(_keys(both[0]));
+        sentinel.cancel(_one(_fee(m, 60)));
     }
 
     /// The admin cancels a guardian change.
@@ -330,7 +373,7 @@ contract OloSentinelTest is OloSentinelBase {
         bytes32 key = sentinel.keyOf(_guardian(address(0)));
         _schedule(_guardian(address(0)));
         vm.prank(ADMIN);
-        sentinel.cancel(_keys(key));
+        sentinel.cancel(_one(_guardian(address(0))));
         (, uint64 eta) = sentinel.pending(key);
         assertEq(eta, 0);
     }
@@ -339,16 +382,15 @@ contract OloSentinelTest is OloSentinelBase {
     function test_no_guardian() public {
         _scheduleAndRun(_guardian(address(0)));
         assertEq(sentinel.guardian(), address(0));
-        bytes32 key = sentinel.keyOf(_fee(m, 60));
         _schedule(_fee(m, 60));
         vm.prank(GUARDIAN);
         vm.expectRevert(IOloSentinel.NotCanceller.selector);
-        sentinel.cancel(_keys(key));
+        sentinel.cancel(_one(_fee(m, 60)));
         vm.prank(address(0));
         vm.expectRevert(IOloSentinel.NotCanceller.selector);
-        sentinel.cancel(_keys(key));
+        sentinel.cancel(_one(_fee(m, 60)));
         vm.prank(ADMIN);
-        sentinel.cancel(_keys(key));
+        sentinel.cancel(_one(_fee(m, 60)));
     }
 
     /// The sentinel's own settings run only as ops: not even the admin calls them directly.
@@ -442,7 +484,7 @@ contract OloSentinelTest is OloSentinelBase {
         vm.warp(eta + 7 days + 1);
         vm.prank(GUARDIAN);
         vm.expectRevert(abi.encodeWithSelector(IOloSentinel.NotScheduled.selector, key));
-        sentinel.cancel(_keys(key));
+        sentinel.cancel(_one(_fee(m, 60)));
         // the stale entry stays in storage until a new op overwrites it
         (, uint64 stale) = sentinel.pending(key);
         assertEq(stale, eta);
@@ -454,6 +496,23 @@ contract OloSentinelTest is OloSentinelBase {
         sentinel.execute(_one(_fee(m, 60)));
         _execute(_fee(m, 70));
         assertEq(book.configOf(m).feePpm(), 70);
+    }
+
+    /// An execute names an op by its bytes, not by the schedule it waited in: an op that
+    /// expired and is scheduled again with the same bytes runs, at its new eta, by the same execute calldata, which a
+    /// Safe could have signed for the first schedule. Docs only: the Safe signs an execute once the eta has come, in
+    /// nonce order, and voids a signed execute whose schedule is gone.
+    function test_an_execute_names_an_op_by_its_bytes() public {
+        bytes memory op = _fee(m, 60);
+        bytes[] memory signed = _one(op); // the execute a Safe signed for the first schedule
+        uint256 eta = _schedule(op);
+        vm.warp(eta + 7 days + 1); // expired, unspent
+        uint256 eta2 = _schedule(op); // the same bytes again
+        assertGt(eta2, eta);
+        vm.warp(eta2);
+        vm.prank(ADMIN);
+        sentinel.execute(signed);
+        assertEq(book.configOf(m).feePpm(), 60, "the first schedule's execute runs the second");
     }
 
     // --------------------------------------------------------------------- keys
@@ -474,7 +533,7 @@ contract OloSentinelTest is OloSentinelBase {
         // run: the key is free
         _schedule(_fee(m, 70));
         vm.prank(GUARDIAN);
-        sentinel.cancel(_keys(key));
+        sentinel.cancel(_one(_fee(m, 70)));
         // cancelled: free again
         _schedule(_fee(m, 80));
     }
