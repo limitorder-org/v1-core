@@ -202,12 +202,16 @@ interface IOloBookExt {
     /// `amount` reverts the call whole (InsufficientBalance), the callback's work with it. A token transferred to the
     /// OLO EVM contract directly credits no account and repays nothing: an account that holds the amount anyway
     /// repays from it, and the transferred token stays in the OLO EVM contract, counted nowhere. The OLO EVM contract is
-    /// unlocked for the callback, so it may call any entry (a take, a place, a withdrawal, a deposit, another flash),
-    /// each settling as it would outside a flash. A withdrawal moves the OLO EVM contract's own tokens out, so a flash
-    /// lends whatever the OLO EVM contract holds of the token (orders' escrow, every account and the fee pot), to come
-    /// back, by a deposit or by what the callback earns, before the callback returns. The credit is checked as any
-    /// credit is (the account stays within 2^255 - 1: AmountOverflow), not against what the OLO EVM contract holds: a
-    /// credit beyond it can be spent inside the OLO EVM contract, not withdrawn (the transfer fails), and is debited
+    /// unlocked for the callback, so it may call any entry but `flash` (a take, a place, a withdrawal, a deposit), each
+    /// settling as it would outside a flash, except that nothing sends the flashed token out of the OLO EVM contract
+    /// until the callback returns: a withdrawal of it, a payout of it to a wallet (a take's, an order's, a
+    /// multicall's), a release of it and a fee collection of it are FlashLocked, and so is a flash inside the callback.
+    /// So the credit is spent inside the OLO EVM contract (a take, an order's escrow) and repaid there, by a deposit or
+    /// by what the callback earns, and the other tokens it earns may leave (a DEX leg paid from the account). Out, the
+    /// credit was all of the token the OLO EVM contract holds (orders' escrow, every account and the fee pot): a
+    /// borrower of a vault share's whole supply could redeem it, re-mint as many shares into the emptied vault and
+    /// repay with those, worth less. The credit is checked as any credit is (the
+    /// account stays within 2^255 - 1: AmountOverflow), not against what the OLO EVM contract holds, and is debited
     /// back either way. The caller must have code to call back: an address without any is BadAddress (an account that
     /// delegates to code, EIP-7702, has some). Not a market entry: no proprietary market's policy is asked (the entries
     /// the callback calls ask theirs). Checks the reentrancy lock at its start (Locked inside another call's token

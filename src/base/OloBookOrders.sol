@@ -34,10 +34,11 @@ abstract contract OloBookOrders is OloBookAssets {
 
     /// @notice An amount as an order rests it: its q and units (OloMath.toUnits) and the amount stored, units x 10^q,
     /// checked to be at least one unit and worth at least the market's minQuote at `tick` (SizeOutOfRange otherwise).
-    /// Every order that must rest passes here: a place, a multicall PLACE, a modify (the batch walk checks its
-    /// sub-orders the same way). A takeThenRest's rest is measured the same way by `OloBook._restsAt`, which skips the
-    /// rest instead of reverting when it is worth too little. `c` is read for minQuote only, a field of the key, so K
-    /// (as `place` and `takeThenRest` pass it) and any version's C give the same answer.
+    /// Every new order that must rest passes here: a place, a multicall PLACE (a modify checks its new order the same
+    /// way in `_modifyOp`, all but a kept one, and the batch walk its sub-orders). A takeThenRest's rest is measured
+    /// the same way by `OloBook._restsAt`, which skips the rest instead of reverting when it is worth too little. `c`
+    /// is read for minQuote only, a field of the key, so K (as `place` and `takeThenRest` pass it) and any version's C
+    /// give the same answer.
     function _restAmount(MarketWord c, uint256 tick, uint256 amount)
         internal
         pure
@@ -200,7 +201,11 @@ abstract contract OloBookOrders is OloBookAssets {
     /// old order's word, its filled amount and proceeds, and the new order's amount stored and word; and the flows to
     /// the maker's quote and base accounts. An order kept at its tick and open amount is NoChange when it has no fills
     /// to pay; with fills the modify pays them, as a claim does, and the order rests on, moving no escrow: a take that
-    /// brings an order down to the size its maker is modifying it to must not revert the maker's call, nor cost the maker a wei of a bid's escrow rounding it cannot pay.
+    /// brings an order down to the size its maker is modifying it to must not revert the maker's call, nor cost the maker a wei of a bid's escrow rounding it cannot pay, nor refuse
+    /// it for an open amount a take left worth less than minQuote (the revert undid the
+    /// maker's other requotes in the same call). Any other new order is checked as a place checks one: a maker's tick,
+    /// at least one unit, worth at least minQuote at the new tick (`_restAmount`'s rule, written out here so that the
+    /// kept order can skip the minimum).
     function _modifyOp(MarketWord c, uint256 slot, uint256 newTick, uint256 newAmount)
         internal
         returns (
@@ -217,8 +222,10 @@ abstract contract OloBookOrders is OloBookAssets {
         if (!word.isLive()) revert NoOrder();
         if (word.ownerOf() != msg.sender) revert NotOrderOwner();
         if (!c.makerTick(newTick)) revert TickOutOfRange();
-        (uint256 newQ, uint256 newUnits, uint256 stored_) = _restAmount(c, newTick, newAmount);
-        stored = stored_;
+        (uint256 newQ, uint256 newUnits) = OloMath.toUnits(newAmount);
+        unchecked {
+            stored = newUnits * OloMath.pow10(newQ); // at most `newAmount`
+        }
         uint256 tick = word.tickOf();
         uint256 open;
         unchecked {
@@ -228,9 +235,16 @@ abstract contract OloBookOrders is OloBookAssets {
             filled = word.filledOf() * unit;
         }
         // kept: the same tick and open amount. With no fills to pay that changes nothing; with fills it pays them, as a
-        // claim does, and the order rests on with the escrow it holds
+        // claim does, and the order rests on with the escrow it holds, worth less than minQuote or not (a take can
+        // leave it so: minQuote is checked when an order rests, not when it fills). Any other order rests anew, a
+        // restable amount at the new tick (`_restAmount`'s check); an amount of no unit is refused either way
         bool kept = newTick == tick && stored == open;
-        if (kept && filled == 0) revert NoChange();
+        if (kept) {
+            if (stored == 0) revert SizeOutOfRange();
+            if (filled == 0) revert NoChange();
+        } else if (!_worthMin(c, newTick, stored)) {
+            revert SizeOutOfRange();
+        }
         bool isBid = word.isBidOf();
         placed = PoolLib.fresh(newTick, newQ, newUnits, isBid, msg.sender);
         OloSlots.store(slot, placed);

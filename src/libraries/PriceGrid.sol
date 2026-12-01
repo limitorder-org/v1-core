@@ -147,11 +147,17 @@ library PriceGrid {
     }
 
     /// @notice The highest tick whose price is at most `mantissa` x 10^`exp10` for any positive integer `mantissa`
-    /// (clamped to MIN_TICK .. MAX_TICK): the inverse of P, for tests and callers (the contract never calls it). It
-    /// clamps to the grid, not to the makers' part of it: a caller snapping a maker's price clamps the result up to
-    /// MIN_MAKER_TICK (decade 4) and to the market's spacing, or the contract refuses the order TickOutOfRange.
+    /// and any `exp10` (clamped to MIN_TICK .. MAX_TICK): the inverse of P, for tests and callers (the contract never
+    /// calls it). It clamps to the grid, not to the makers' part of it: a caller snapping a maker's price clamps the
+    /// result up to MIN_MAKER_TICK (decade 4) and to the market's spacing, or the contract refuses the order
+    /// TickOutOfRange.
     function tickAtOrBelow(uint256 mantissa, int256 exp10) internal pure returns (uint256) {
         require(mantissa != 0, "PriceGrid: zero");
+        // off the grid whatever the mantissa, clamped before the exponent moves (an
+        // exponent near int256's ends overflowed first): 10^36 is past P(MAX_TICK) = 999,999e30, and a mantissa below
+        // 2^256 < 10^78 at 10^-116 is below 10^-38 = P(0); between them nothing below overflows
+        if (exp10 >= 36) return MAX_TICK;
+        if (exp10 <= -116) return MIN_TICK;
         // normalize the mantissa to 6 figures, moving the exponent
         while (mantissa >= 10 * MANTISSA_BASE) {
             mantissa /= 10;

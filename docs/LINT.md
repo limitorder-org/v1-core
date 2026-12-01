@@ -1,6 +1,6 @@
 # OloBook lint triage
 
-`forge lint src`, forge 1.8.5 (51a52c5): 201 warnings, none of which calls for a code change.
+`forge lint src`, forge 1.8.5 (51a52c5): 205 warnings, none of which calls for a code change.
 Each is a pattern the code uses on purpose, a value with a bound the code enforces (and a test holds), or a false
 positive. This page says which, by rule and by function: line numbers move with every edit, so rerun the command
 after a change and read new warnings against these classes.
@@ -8,11 +8,11 @@ after a change and read new warnings against these classes.
 | rule | count | verdict |
 | --- | ---: | --- |
 | unsafe-typecast | 111 | intentional or bounded: see below |
-| require-revert-in-loop | 40 | by design: invalid input in a parse, fill or settle loop reverts the call |
+| require-revert-in-loop | 43 | by design: invalid input in a parse, fill or settle loop reverts the call |
 | reentrancy-events | 6 | an event after a token transfer, under the reentrancy lock |
 | reentrancy-events | 14 | false positive: no external call before the event |
 | reentrancy-events | 1 | by design: `Flash` logs a flash once its callback has returned and the credit is debited back |
-| reentrancy-no-eth | 1 | by design: a flash's debit, the repayment, follows its callback, which runs with the lock open on purpose |
+| reentrancy-no-eth | 1 | by design: a flash's mark cleared and its debit, the repayment, follow its callback, which runs with the lock open on purpose |
 | reentrancy-no-eth | 1 | by design: a pay callback (CALLBACK) runs under the entry's lock; only the lock's release writes after it |
 | uninitialized-local | 10 | false positive: a cursor or counter from 0, 0 as the value meant, or a read only on the path that assigns |
 | divide-before-multiply | 3 | intended: a floor the code takes on purpose (whole units, quote mode's n1) |
@@ -22,6 +22,7 @@ after a change and read new warnings against these classes.
 | incorrect-strict-equality | 2 | by design: a pull, by transferFrom or by callback, must deliver exactly the amount credited |
 | missing-zero-check | 1 | by design: `transferOwnership(address(0))` withdraws a pending proposal |
 | missing-zero-check | 1 | false positive: the constructor's fee recipient is checked in `_setFeeRecipient`, the extension by its code |
+| missing-zero-check | 1 | false positive: a flash's token, marked in `_flashToken`, is a registered token (UnknownToken otherwise), never zero |
 | missing-events-access-control | 1 | false positive: `setProprietaryListingAllowed` logs ProprietaryListerSet on the line after its write |
 
 ## unsafe-typecast (111)
@@ -99,8 +100,10 @@ which call no other contract. The admin events of `setGlobalMakerShare`, `setPai
 ## flash: reentrancy-events (1) and reentrancy-no-eth (1)
 
 `flash` calls its caller back (`IOloFlashCallback.oloFlashCallback`) between the credit and the debit, with the lock
-open, so the callback may call any entry: that is what a flash is. After the call come the debit, `_debit` on the
-caller's account (reentrancy-no-eth: `_accounts` written after an external call), and `Flash` (reentrancy-events).
+open, so the callback may call any entry: that is what a flash is. After the call come the mark's clearing
+(`_flashToken = address(0)`, reentrancy-no-eth: a transient variable written after an external call; it was set before
+the call so that no transfer sends the flashed token out while the callback runs), the debit, `_debit` on the caller's
+account, and `Flash` (reentrancy-events).
 The debit reads the account as the callback left it, fresh, and is the repayment; nothing read before the call is
 used after it but the token's id, the amount and the caller, which no callback changes. `Flash` comes after every event
 the callback's calls logged, and only once the flash is repaid. A flash checks the lock first, so no token's callback
@@ -146,17 +149,19 @@ pays or receives within its amount over the makers' whole grid and every fee.
 
 ## The others
 
-- **require-revert-in-loop (40).** Every check a loop can reach reverts the whole call. The multicall's op loop (22):
+- **require-revert-in-loop (43).** Every check a loop can reach reverts the whole call. The multicall's op loop (24):
   the stream's own checks (an op cut short or of an unknown code, a token id no listing registered, a market index past
   the header: BadOp), the market's version (a header K resolved when the stream switches to it, `_current`:
   UnknownMarket; a header C checked current at its first PLACE or MODIFY, `_checkCurrent`: MarketFrozen or
   UnknownMarket), a proprietary market's policy at that first PLACE or MODIFY (`_admit`: NotAdmitted) and every check of
   the ops it runs: a PLACE's tick (`_marketOp`), its flags and busy positions (SlotBusy, in `_placeOp`'s probe loop); a
-  PLACE's or MODIFY's size (`_restAmount`); a CANCEL's, CLAIM's and MODIFY's order and owner, a CLAIM's fills and a
-  MODIFY's tick and NoChange (`_cancelOp`, `_claimOp`, `_modifyOp`); a fifth token (`_entryOf`, TooManyTokens); and the
-  pot's bound (`_creditPot`, through `_splitFee`). `_commit`'s loops (4): an account's bound and balance (`_credit`,
-  `_debit`, through `_moveAccount`), a short delivery (`_pull`, FeeOnTransfer) and a failed transfer (`SafeTransfer`,
-  TransferFailed). A take's walk of its list (12): a segment past the list or of an unknown kind (`_fillSegments`), a
+  PLACE's size (`_restAmount`); a CANCEL's, CLAIM's and MODIFY's order and owner, a CLAIM's fills and a MODIFY's tick,
+  size (a new order worth less than minQuote, a kept one of no unit) and NoChange (`_cancelOp`, `_claimOp`,
+  `_modifyOp`); a fifth token (`_entryOf`, TooManyTokens); and the pot's bound (`_creditPot`, through `_splitFee`).
+  `_commit`'s loops (5): an account's bound and balance (`_credit`, `_debit`, through `_moveAccount`), a short delivery
+  (`_pull`, FeeOnTransfer), the flashed token sent out inside a flash's callback (`_push`, FlashLocked) and a failed
+  transfer (`SafeTransfer`, TransferFailed). A take's walk of its list (12): a segment past the list or of an unknown
+  kind (`_fillSegments`), a
   position segment of no whole number of entries (`_fillList`), a group past its segment or with a mask naming no
   sub-order or one past 3 (`_fillBatches`), the exact sum past its bound (`_accrue`, and `_affordable` before it
   scales: AmountOverflow, OloBookTakes' note 3), and a quote-mode sell's budget past 2^126 (`_quoteCap`: AmountOverflow,
@@ -190,12 +195,13 @@ pays or receives within its amount over the makers' whole grid and every fee.
   which `listMarketQuoteProprietary` checks, and logs ProprietaryListerSet(lister, allowed) on the next line; the lint
   does not see the event. `test_listing_refusals` and `test_a_removed_lister_s_market_trades_on` (OloProprietary)
   expect it.
-- **missing-zero-check (2).** `transferOwnership(address(0))` withdraws a pending proposal, as `IOwned2Step` says;
+- **missing-zero-check (3).** `transferOwnership(address(0))` withdraws a pending proposal, as `IOwned2Step` says;
   ownership moves only when the proposed owner accepts, so it cannot be lost to a zero address. The constructor's
   addresses are checked where the lint does not follow: the fee recipient in `_setFeeRecipient` (zero or the OLO EVM
   contract: BadAddress), the extension by its code (zero has none: BadAddress). `takeAndPay(k, list, params,
   address(0))` credits the caller's account, as `IOloBook` says (`test_take_and_pay_to_the_account`); the lint no longer
-  flags it, as the recipient rides in the walk's mode word rather than in a state variable.
+  flags it, as the recipient rides in the walk's mode word rather than in a state variable. `flash` marks its token in
+  `_flashToken` after `tokenId[token]` was found nonzero (UnknownToken otherwise), so the mark is never zero.
 
 ## OloSentinel (`forge lint sentinel`, 2026-11-22)
 

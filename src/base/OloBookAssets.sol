@@ -135,7 +135,8 @@ abstract contract OloBookAssets is OloBookStorage {
     /// @notice Splits the fee a settle's fills earned at the share of the version they rest in, C's makerBps (C is the
     /// version's: its orders' slots are hashed from it, so the caller's C is the one the order was placed under, and no
     /// storage is read): returns the maker's part, floored, and credits the rest to the protocol's pot of the quote
-    /// token. A cancel, a claim, a modify and a batch operation that settles fills call it.
+    /// token. A cancel, a claim, a modify and a batch operation that settles fills call it, the batch operation once
+    /// over its sub-orders' fees (`_batchFlows`).
     function _splitFee(MarketWord c, uint256 fee) internal returns (uint256 makerPart) {
         uint256 makerBps = c.makerBps();
         unchecked {
@@ -175,9 +176,13 @@ abstract contract OloBookAssets is OloBookStorage {
         if (IERC20Minimal(token).balanceOf(address(this)) != before + amount) revert FeeOnTransfer();
     }
 
-    /// @notice Transfers `amount` of `token` out to `to`; nothing for a zero amount.
+    /// @notice Transfers `amount` of `token` out to `to`; nothing for a zero amount. Every token the contract sends
+    /// leaves here, so here a flash's token is kept in while its callback runs (FlashLocked: `_flashToken`).
     function _push(address token, address to, uint256 amount) internal {
-        if (amount != 0) SafeTransfer.transfer(token, to, amount);
+        if (amount != 0) {
+            if (token == _flashToken) revert FlashLocked();
+            SafeTransfer.transfer(token, to, amount);
+        }
     }
 
     // ------------------------------------------------------------------ ledger

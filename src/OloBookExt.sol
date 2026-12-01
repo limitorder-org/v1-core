@@ -247,9 +247,14 @@ contract OloBookExt is IOloBookExt, IOloBookRelease, OloBookBase {
         if (amount > AccountLib.AMOUNT_MASK) revert AmountOverflow();
         // a caller to call back: an address without code (a plain account) has none, and is told so
         if (msg.sender.code.length == 0) revert BadAddress();
+        // one flash at a time, so that `_flashToken` names the token of every flash open
+        if (_flashToken != address(0)) revert FlashLocked();
         _credit(id, amount);
-        // the caller's work, on its accounts; a callback's revert is the flash's
+        // the caller's work, on its accounts, with the token kept in until it returns (`_push`); a callback's revert
+        // is the flash's
+        _flashToken = token;
         IOloFlashCallback(msg.sender).oloFlashCallback(token, amount, data);
+        _flashToken = address(0);
         // the repayment: the account holds the amount again, or the whole call reverts (InsufficientBalance)
         _debit(id, amount);
         emit Flash(msg.sender, token, amount);

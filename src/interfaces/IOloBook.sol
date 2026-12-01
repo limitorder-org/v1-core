@@ -114,8 +114,10 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// rests by `place`). Keeping the tick and the open amount is NoChange when the order has no fills to pay;
     /// with fills the modify pays them, as a claim does, and the order rests on with the escrow it holds (no escrow
     /// moves, so no rounding of a bid's), so a take that brings an order down to the size its maker is modifying it to
-    /// does not revert the maker's call. A kept order is checked as any rest is (a maker's tick, minQuote at it): a take
-    /// can leave an order worth less than minQuote, and its fills are then paid by `claim` (SizeOutOfRange here).
+    /// does not revert the maker's call. A kept order is not held to minQuote: a take can leave an order worth less
+    /// than minQuote, and its kept modify pays the fills and leaves it resting, as `claim` does (a kept order of no
+    /// unit left, one filled whole, is SizeOutOfRange: `claim` pays it). Any other new order is a maker's tick, at
+    /// least one unit and worth at least minQuote at the new tick (TickOutOfRange, SizeOutOfRange).
     /// @param k The market's key K, as `cancel`'s
     /// @param params pos 0-31 | newTick 32-57 (a maker's tick) | newAmount 58-169 (base wei, stored as its own units
     /// and q) | flags 170-177 | the order's version's tag 206-255
@@ -248,17 +250,20 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// other side turns it: it is settled on its old side (its fills paid, its open amount refunded) and its order
     /// escrowed on the new one, a changed order even at the same tick and amount. The others are untouched. An order
     /// equal to the sub-order's tick, open amount and side reverts NoChange when the sub-order has no fills to pay
-    /// (with fills it rests again and they are paid, as a claim pays them, and no escrow moves for it, but it is
-    /// checked as any order rested: one a take left worth less than minQuote reverts the whole modify SizeOutOfRange, so
-    /// a requote names only the sub-orders that change and a claim pays that one's fills); an empty index's zero order
+    /// (with fills it rests again and they are paid, as a claim pays them, and no escrow moves for it, whatever a take
+    /// left it worth: a kept order is not held to minQuote, as a pool order's kept `modify` is not; one filled whole
+    /// has no unit to keep, SizeOutOfRange, and a claim pays it); an empty index's zero order
     /// reverts NoChange whatever its side. An earlier encoding had a slot side S (params bit 3) and
     /// these bits as flips against it, read by a modify against the S stored: an encoder of that rule must not call
     /// this contract, as the deployment decides the rule (bit 3 set is BadBatch, which refuses its bids, but its modify
     /// of bit 3 clear is read as sides here). kind 3, cancel: each live sub-order the mask names is settled and emptied
     /// (NoOrder when none is live). kind 4, claim: every sub-order's fills are paid, and one with nothing open is
     /// emptied. A settle pays the fills' proceeds and the maker's part of their fee at the share of the slot's version,
-    /// the pot the rest. A sub-order stores its amount as its own units and q (fewer than 2^30 units), at least one
-    /// unit and worth at least the market's minQuote; its tick is a maker's tick (on the grid, on the spacing). A slot
+    /// the pot the rest: each sub-order's fee is floored, and the operation splits their sum once, which can give the
+    /// maker up to a wei a sub-order past the first more than the same fills settled one at a time. A sub-order stores
+    /// its amount as its own units and q (fewer than 2^30 units), at least one unit and worth at least the market's
+    /// minQuote when it rests (a kept one at what a take left it); its tick is a maker's tick (on the grid, on the
+    /// spacing). A slot
     /// is (version, maker, slot number): a post rests in the market's current version (`k` exactly K, UnknownMarket
     /// otherwise; the params' tag is not read). Every other kind names the slot by the params' tag, which must be the
     /// slot's own version, the one it was posted in: a cancel and a claim settle that version's slot; a replace and a
