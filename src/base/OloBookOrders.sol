@@ -27,16 +27,16 @@ abstract contract OloBookOrders is OloBookAssets {
     /// positions to try when the named one is busy, pos .. pos + k; the order lands on the first free one.
     uint256 internal constant PROBE_SHIFT = 4;
 
-    /// @dev The low bits of what the callers pass `_placeOp` mean nothing: a place's flags bits 0 and 3 (the caller
-    /// strips its settle bits 1-2 first), a multicall PLACE's side byte bits 1-3 (its side bit 0 stripped), and a
-    /// takeThenRest passes its probes alone.
+    /// @dev The low bits of what the callers pass `_placeOp` mean nothing: a place's flags bit 0 (the caller strips
+    /// its settle bits 1-3 first), a multicall PLACE's side byte bits 1-3 (its side bit 0 stripped), and a
+    /// takeThenRest and a multicall TAKE op with REST pass their probes alone.
     uint256 internal constant NOT_PLACE_FLAGS = 0x0f;
 
     /// @notice An amount as an order rests it: its q and units (OloMath.toUnits) and the amount stored, units x 10^q,
     /// checked to be at least one unit and worth at least the market's minQuote at `tick` (SizeOutOfRange otherwise).
     /// Every new order that must rest passes here: a place, a multicall PLACE (a modify checks its new order the same
     /// way in `_modifyOp`, all but a kept one, and the batch walk its sub-orders). A takeThenRest's rest is measured
-    /// the same way by `OloBook._restsAt`, which skips the rest instead of reverting when it is worth too little. `c`
+    /// the same way by `_restsAt`, which skips the rest instead of reverting when it is worth too little. `c`
     /// is read for minQuote only, a field of the key, so K (as `place` and `takeThenRest` pass it) and any version's C
     /// give the same answer.
     function _restAmount(MarketWord c, uint256 tick, uint256 amount)
@@ -49,6 +49,23 @@ abstract contract OloBookOrders is OloBookAssets {
             stored = units * OloMath.pow10(q); // at most `amount`
         }
         if (!_worthMin(c, tick, stored)) revert SizeOutOfRange();
+    }
+
+    /// @notice `amount` as it would rest at `tick`: its q and units (OloMath.toUnits), the amount stored, units x 10^q,
+    /// and whether that is worth at least the market's minQuote there (`_worthMin`; `_restAmount` for an order that
+    /// must rest). The tick is not checked here: one off the makers' grid is valued like any other (a tick below 2^26
+    /// cannot overflow `_worthMin`), and its callers, `takeThenRest` and a multicall TAKE op with REST, refuse it
+    /// whenever anything is left. `c` is read for minQuote only, a key field: K or any version's C.
+    function _restsAt(MarketWord c, uint256 tick, uint256 amount)
+        internal
+        pure
+        returns (uint256 q, uint256 units, uint256 stored, bool rests)
+    {
+        (q, units) = OloMath.toUnits(amount);
+        unchecked {
+            stored = units * OloMath.pow10(q); // at most `amount`
+        }
+        rests = _worthMin(c, tick, stored);
     }
 
     /// @notice Whether `stored` base wei at `tick` is a restable order: not zero, and worth at least the market's

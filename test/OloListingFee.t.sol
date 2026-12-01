@@ -5,6 +5,7 @@ pragma solidity 0.8.38;
 import {OloBase} from "./OloBase.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBook} from "../src/interfaces/IOloBook.sol";
 import {OloBookExt} from "../src/OloBookExt.sol";
 import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
 import {IOwned2Step} from "../src/interfaces/IOwned2Step.sol";
@@ -12,12 +13,12 @@ import {SafeTransfer} from "../src/libraries/SafeTransfer.sol";
 
 /// A fee recipient that refuses the native currency, or re-enters the OLO EVM contract from inside the payment.
 contract Recipient {
-    OloBook book;
+    IOloBook book;
     bool refuse;
     bool reenter;
     bytes4 public seen;
 
-    constructor(OloBook book_) {
+    constructor(IOloBook book_) {
         book = book_;
     }
 

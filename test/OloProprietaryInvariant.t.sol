@@ -4,6 +4,7 @@ pragma solidity 0.8.38;
 
 import {Test} from "forge-std/Test.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBook} from "../src/interfaces/IOloBook.sol";
 import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
 import {MarketWord} from "../src/interfaces/MarketWord.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
@@ -19,7 +20,7 @@ contract ProprietaryHandler is Test {
     uint256 constant T = 34_200_000;
     uint256 constant LOT = 1e6;
 
-    OloBook public book;
+    IOloBook public book;
     RolePolicy public policy;
     MockERC20 public base;
     MockERC20 public quote;
@@ -51,7 +52,7 @@ contract ProprietaryHandler is Test {
     uint256 public exitsOk;
     uint256 public exitsByRevoked;
 
-    constructor(OloBook book_, RolePolicy policy_, MockERC20 base_, MockERC20 quote_, MarketWord pc_) {
+    constructor(IOloBook book_, RolePolicy policy_, MockERC20 base_, MockERC20 quote_, MarketWord pc_) {
         book = book_;
         policy = policy_;
         base = base_;

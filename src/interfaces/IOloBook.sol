@@ -54,8 +54,10 @@ import {MarketWord} from "./MarketWord.sol";
 /// never holding them itself. The contract still pulls from nobody but its caller, and pays only the caller, or the
 /// wallet a `withdrawTo`, a `takeAndPay` or an `IOloBookRelease.settlePositionToAddress` names out of the caller's own
 /// account, take or order.
-interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
-    /// @notice The extension the OLO EVM contract forwards its listing, admin and pre-warming entries to
+interface IOloBookCore is IOwned2Step, IOloBookBase {
+    /// @notice The extension: the OLO EVM contract runs there, by delegatecall on its own storage, IOloBookExt's
+    /// listing, admin, pre-warming and flash entries, IOloBookRelease's release paid to an address, and a multicall
+    /// TAKE op's walk
     function ext() external view returns (address);
 
     /// @notice The native currency a listing pays, in wei; 0 until the owner sets one (`setCurrentListingFee`).
@@ -289,8 +291,8 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// wallet appends after the arguments are not read
     function manageBatchSubs(MarketWord k, uint256 params, uint256[2] calldata amountWords) external;
 
-    /// @notice Runs a packed stream of pool ops for the caller under one lock, settles one net amount per account,
-    /// and logs the stream as one Ops event.
+    /// @notice Runs a packed stream of takes and pool ops for the caller under one lock, settles one net amount per
+    /// account, and logs the stream as one Ops event (a stream of takes alone as their Take events only).
     /// @dev `data` is a header, markets u8 | markets x a market word u256, then the ops, each naming its market by an
     /// index into the header. A header word is the market's key K or one version's C. K names the market's current
     /// version for the whole run of ops under it, read when the stream switches to it (a run of cancels alone reads it
@@ -303,7 +305,16 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// (6 bytes). MODIFY 0x04: c u8 | pos u32 | newTick u32 | newAmount u112 (24 bytes). DEPOSIT 0x05 and WITHDRAW
     /// 0x06: tokenId u32 | amount u128 (21 bytes): the amount moves between the wallet and the account whatever
     /// `settle` says, so a DEPOSIT pulls from the wallet even with neither WALLET nor AUTO (netted per token with the
-    /// stream's other wallet flows; by the caller's callback with CALLBACK).
+    /// stream's other wallet flows; by the caller's callback with CALLBACK). TAKE 0x07: c u8 | flags u8 | amount
+    /// u112 | maxLeft u80 | len u16 | list (29 bytes and the list, `take`'s list): `take` over the list in the version
+    /// the header word names (K: the current one), flags bit 0 buyBase, 0x02 quote mode, 0x80 fill-or-kill with maxLeft
+    /// its tolerance, any other bit BadFlags; or REST 0x04 with the rest's probes at bits 4-6 (no quote mode, no
+    /// fill-or-kill): `takeThenRest`, maxLeft's bytes holding the limit tick (u32 below 2^26, TickOutOfRange otherwise,
+    /// whatever is left) and the rest's position (u32), what the fills leave resting at the limit in the market's
+    /// current version as `takeThenRest`'s rest does. The TAKE ops lead the stream: one after any other op is BadOp.
+    /// Each logs its Take event (and a rest's Placed) as it runs, so a stream's takes are logged before its Ops event,
+    /// the order its ops ran in, and a stream of TAKE ops alone logs no Ops. A take's flows, and a rest's escrow, join
+    /// the stream's and settle by `settle` with them: what a later CLAIM or CANCEL releases pays for an earlier take.
     /// @param settle How the net amounts settle (SettleFlags)
     /// @param data The header and the ops
     function multicall(uint8 settle, bytes calldata data) external;
@@ -398,3 +409,6 @@ interface IOloBook is IOwned2Step, IOloBookExt, IOloBookBase {
     /// @param params The listing word
     function marketIdGivenListingWord(MarketWord params) external view returns (uint32);
 }
+
+/// @notice The OLO EVM contract's whole interface: its own entries and the extension's, reached by its fallback.
+interface IOloBook is IOloBookCore, IOloBookExt {}

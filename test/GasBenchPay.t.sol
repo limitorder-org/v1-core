@@ -5,6 +5,7 @@ pragma solidity 0.8.38;
 import {OloBase} from "./OloBase.sol";
 import {OloOps} from "./OloOps.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBook} from "../src/interfaces/IOloBook.sol";
 import {IOloPayCallback} from "../src/interfaces/IOloPayCallback.sol";
 import {IOloBookRelease} from "../src/interfaces/IOloBookRelease.sol";
 import {MarketWord} from "../src/interfaces/MarketWord.sol";
@@ -13,10 +14,10 @@ import {MockERC20} from "./utils/MockERC20.sol";
 /// A router's shape, for the benches: a wallet approves it, it calls the OLO EVM contract with WALLET | CALLBACK, and its
 /// callback moves the wallet's tokens straight to the contract. No state of its own but the payer in flight.
 contract BenchPayer is IOloPayCallback {
-    OloBook public immutable book;
+    IOloBook public immutable book;
     address private transient _from;
 
-    constructor(OloBook book_) {
+    constructor(IOloBook book_) {
         book = book_;
     }
 

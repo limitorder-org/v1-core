@@ -3,9 +3,7 @@
 pragma solidity 0.8.38;
 
 import {OloBookBase} from "./base/OloBookBase.sol";
-import {IOloBook} from "./interfaces/IOloBook.sol";
-import {IOloBookRelease} from "./interfaces/IOloBookRelease.sol";
-import {IOloBookExt} from "./interfaces/IOloBookExt.sol";
+import {IOloBookCore} from "./interfaces/IOloBook.sol";
 import {AMOUNT_FIELD, AccountLib, KEY_BITS, OloSlots, PoolWord, TICK_FIELD} from "./OloTypes.sol";
 import {C_KEY_MASK, C_TAG_FIELD, MarketLib} from "./types/Market.sol";
 import {MarketWord} from "./interfaces/MarketWord.sol";
@@ -16,18 +14,19 @@ using MarketLib for MarketWord;
 
 /// @title OloBook
 /// @notice The OLO EVM contract: accounts, pool orders, batch slots, takes and the multicall (see IOloBook).
-/// @dev Everything cold (listing, admin, pre-warming, flash) runs in OloBookExt by delegatecall on this storage; its
-/// selectors are forwarded here.
-contract OloBook is IOloBook, OloBookBase {
-    /// @inheritdoc IOloBook
+/// @dev Everything cold (listing, admin, pre-warming, flash, a release paid to an address) and a multicall TAKE op's
+/// walk run in OloBookExt by delegatecall on this storage: the fallback forwards every selector this contract does
+/// not define, and the two listings, which send a fee, have payable stubs.
+contract OloBook is IOloBookCore, OloBookBase {
+    /// @inheritdoc IOloBookCore
     address public immutable ext;
 
     /// @dev The owner is the deployer, `msg.sender`: a contract that deploys the OLO EVM contract (a factory, a CREATE2
     /// deployer) owns it, and hands it on (`transferOwnership`) itself or keeps it. The deploy script deploys from its
     /// account by a plain CREATE.
     /// @param feeRecipient_ The wallet `collectFees` pays, not zero and not the OLO EVM contract (BadAddress)
-    /// @param ext_ The extension the OLO EVM contract forwards its listing, admin and pre-warming entries to, an
-    /// address with code (BadAddress)
+    /// @param ext_ The extension, where the OLO EVM contract runs its listing, admin, pre-warming, flash and release
+    /// entries and a multicall TAKE op's walk, an address with code (BadAddress)
     /// @param globalFeeFloor_ The global fee floor the contract is born with, in ppm (10 bps = 1,000; 0: none), at most
     /// 1,000,000 (BadMarketConfig): every listing meets it from the first block, so no market can be listed below it
     /// before the owner sets one. Logged as GlobalFeeFloorSet, 0 included
@@ -46,17 +45,17 @@ contract OloBook is IOloBook, OloBookBase {
 
     // --------------------------------------------------------------- accounts
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function deposit(address token, uint256 amount) external lock {
         _deposit(token, amount);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function withdraw(address token, uint256 amount) external lock {
         _withdraw(token, amount, msg.sender);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function withdrawTo(address token, uint256 amount, address to) external lock {
         if (to == address(0) || to == address(this)) revert BadAddress();
         _withdraw(token, amount, to);
@@ -73,8 +72,12 @@ contract OloBook is IOloBook, OloBookBase {
     uint256 private constant OP_MODIFY = 4;
     uint256 private constant OP_DEPOSIT = 5;
     uint256 private constant OP_WITHDRAW = 6;
+    uint256 private constant OP_TAKE = 7;
+    /// @dev OloBookExt.multicallTake()'s selector.
+    uint256 private constant MULTICALL_TAKE = 0xdc64471f;
 
-    /// @dev Byte k = op k's length: 1 PLACE 25, 2 CANCEL 6, 3 CLAIM 6, 4 MODIFY 24, 5 DEPOSIT 21, 6 WITHDRAW 21.
+    /// @dev Byte k = op k's length: 1 PLACE 25, 2 CANCEL 6, 3 CLAIM 6, 4 MODIFY 24, 5 DEPOSIT 21, 6 WITHDRAW 21. A TAKE
+    /// (7) has none here: the TAKE ops lead the stream, run before this table is read, each 29 bytes and its list.
     uint256 private constant OP_LENGTHS = 0x15151806061900;
 
     /// @dev A stream's market index before any market entry.
@@ -93,7 +96,7 @@ contract OloBook is IOloBook, OloBookBase {
     uint256 private constant REST_TICK = 121; // takeThenRest
     uint256 private constant REST_POS = 147;
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function place(MarketWord k, uint256 params)
         external
         lockIf(uint8(params >> PLACE_FLAGS) & SettleFlags.MASK != 0)
@@ -133,7 +136,11 @@ contract OloBook is IOloBook, OloBookBase {
         orderId = c.tagCarried() | landed;
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
+    /// @dev Locked with WALLET alone, where `place`, `modify`, `manageBatchSubs` and the takes lock with any settle
+    /// bit: a cancel's two flows are credits (the open amount's refund, the fills' proceeds and the maker's part of
+    /// their fee), so only WALLET, which pushes them, calls a token; with AUTO or CALLBACK alone nothing is pulled and
+    /// the flows go to the accounts. A cancel that came to owe anything would lock as `modify` does.
     function cancel(MarketWord k, uint256 params)
         external
         lockIf(uint8(params >> ORDER_FLAGS) & SettleFlags.WALLET != 0)
@@ -150,7 +157,8 @@ contract OloBook is IOloBook, OloBookBase {
         _settleFlows(_acctKeys(c), quoteFlow, baseFlow, settle);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
+    /// @dev Locked with WALLET alone, as `cancel` is: a claim's flows are credits too.
     function claim(MarketWord k, uint256 params)
         external
         lockIf(uint8(params >> ORDER_FLAGS) & SettleFlags.WALLET != 0)
@@ -169,7 +177,7 @@ contract OloBook is IOloBook, OloBookBase {
         _settleFlows(_acctKeys(c), quoteFlow, baseFlow, settle);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function modify(MarketWord k, uint256 params)
         external
         lockIf(uint8(params >> MODIFY_FLAGS) & SettleFlags.MASK != 0)
@@ -189,7 +197,7 @@ contract OloBook is IOloBook, OloBookBase {
 
     // ------------------------------------------------------------------ takers
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     /// @dev Each position's word and each batch slot's word is read once and written once.
     function take(MarketWord k, bytes calldata list, uint256 params)
         external
@@ -203,7 +211,7 @@ contract OloBook is IOloBook, OloBookBase {
         return _take(_newWalk(k, params), list);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     /// @dev Named for its selector (0xfba3dbb0), which sorts after every entry a taker, a maker, a flash or a listing
     /// calls: the dispatcher compares selectors in order, so none of them pays a comparison more to reach.
     function takeAndPay(MarketWord k, bytes calldata list, uint256 params, address to)
@@ -224,7 +232,7 @@ contract OloBook is IOloBook, OloBookBase {
         return _finishTake(walk, 0);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     /// @dev Named for its selector (0x315cf9dc), which sorts fifth, between `orderOf` and `balanceOf`: the dispatcher
     /// compares selectors in order, so an entry sorted earlier pays less to reach (takeAndRest's 0x4fd9c7a7 sorted
     /// tenth).
@@ -283,23 +291,6 @@ contract OloBook is IOloBook, OloBookBase {
         }
     }
 
-    /// @notice `amount` as it would rest at `tick`: its q and units (OloMath.toUnits), the amount stored, units x 10^q,
-    /// and whether that is worth at least the market's minQuote there (`_worthMin`; `_restAmount` for an order that
-    /// must rest). The tick is not checked here: one off the makers' grid is valued like any other (a tick below 2^26
-    /// cannot overflow `_worthMin`), and `takeThenRest` refuses it whenever anything is left. `c` is read for minQuote
-    /// only, a key field: `takeThenRest` passes K.
-    function _restsAt(MarketWord c, uint256 tick, uint256 amount)
-        internal
-        pure
-        returns (uint256 q, uint256 units, uint256 stored, bool rests)
-    {
-        (q, units) = OloMath.toUnits(amount);
-        unchecked {
-            stored = units * OloMath.pow10(q); // at most `amount`
-        }
-        rests = _worthMin(c, tick, stored);
-    }
-
     // ---------------------------------------------------------------- batches
     // A maker's batch slot holds up to four sub-orders, bids, asks or both, in two words, every one on chain: the main
     // word (ticks, q, open units and each sub-order's absolute side) and the settlement word (bases). Batch
@@ -307,7 +298,7 @@ contract OloBook is IOloBook, OloBookBase {
     // and nobody else can take the slot or exhaust it (a take writes the main word, filling sub-orders as it does pool
     // orders), so a maker names a fixed slot per group of orders (0 for one) and works on it in place.
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     /// @dev Named for its selector (0x9101d2b1), which sorts where `manageBatch(uint256,uint256)`'s 0x95d3c37d did,
     /// between `owner` and `tokenCount`: the dispatcher compares selectors in order, so every hot entry keeps its cost.
     function manageBatchSubs(MarketWord k, uint256 params, uint256[2] calldata amountWords)
@@ -348,6 +339,7 @@ contract OloBook is IOloBook, OloBookBase {
     uint256 private constant OP_NEW_SIZE_AT = 64;
     uint256 private constant OP_TOKEN_AT = 216;
     uint256 private constant OP_AMOUNT_AT = 88;
+    uint256 private constant OP_TAKE_LIST_AT = 24; // a TAKE's list length, bytes 27-28
 
     /// @notice A multicall's header and its current market, in memory so the loop runs with few live stack values.
     struct Stream {
@@ -362,7 +354,7 @@ contract OloBook is IOloBook, OloBookBase {
         // rewritten to where it landed, which the Ops event logs instead of the calldata (`_noteLanded`)
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function multicall(uint8 settle, bytes calldata data) external lock {
         if (settle & ~SettleFlags.MASK != 0) revert BadFlags();
         Ledger memory ledger = _newLedger();
@@ -375,23 +367,34 @@ contract OloBook is IOloBook, OloBookBase {
         uint256 end = data.length;
         if (cursor > end) revert BadOp();
         stream.marketIndex = NONE;
-        while (cursor < end) {
-            uint256 opWord = uint256(bytes32(data[cursor:]));
-            uint256 op = opWord >> OP_CODE_AT;
-            uint256 len = (OP_LENGTHS >> (op << 3)) & 0xff;
-            if (len == 0 || cursor + len > end) revert BadOp();
-            if (op == OP_DEPOSIT || op == OP_WITHDRAW) {
-                _tokenOp(ledger, opWord, op);
-            } else {
-                uint256 i = (opWord >> OP_MARKET_AT) & 0xff;
-                if (i != stream.marketIndex) _switchMarket(stream, data, i);
-                uint256 landed = _marketOp(stream, ledger, opWord, op);
-                if (op == OP_PLACE && landed != uint32(opWord >> OP_POS_AT)) _noteLanded(stream, data, cursor, landed);
-            }
-            cursor += len;
+        // the TAKE ops first, each logged by its own Take event; the other ops follow them (a TAKE among those is
+        // BadOp: OP_LENGTHS gives it no length), so a stream's Take events come before its Ops event, the order a replay
+        // of the OLO Book reads them in, and a stream of TAKE ops alone logs no Ops
+        while (cursor < end && uint256(bytes32(data[cursor:])) >> OP_CODE_AT == OP_TAKE) {
+            cursor += _takeOp(stream, ledger, data, cursor);
         }
-        if (stream.ops.length == 0) emit Ops(msg.sender, data);
-        else emit Ops(msg.sender, stream.ops);
+        if (cursor < end || cursor == HEADER_COUNT + numMarkets * HEADER_MARKET) {
+            while (cursor < end) {
+                uint256 opWord = uint256(bytes32(data[cursor:]));
+                uint256 op = opWord >> OP_CODE_AT;
+                uint256 len = (OP_LENGTHS >> (op << 3)) & 0xff;
+                if (len == 0 || cursor + len > end) revert BadOp();
+                if (op >= OP_DEPOSIT) {
+                    // codes 5 and 6 (OP_LENGTHS refused every other above 4): the account ops
+                    _tokenOp(ledger, opWord, op);
+                } else {
+                    uint256 i = (opWord >> OP_MARKET_AT) & 0xff;
+                    if (i != stream.marketIndex) _switchMarket(stream, data, i);
+                    uint256 landed = _marketOp(stream, ledger, opWord, op);
+                    if (op == OP_PLACE && landed != uint32(opWord >> OP_POS_AT)) {
+                        _noteLanded(stream, data, cursor, landed);
+                    }
+                }
+                cursor += len;
+            }
+            if (stream.ops.length == 0) emit Ops(msg.sender, data);
+            else emit Ops(msg.sender, stream.ops);
+        }
         _commit(ledger, settle);
     }
 
@@ -406,6 +409,51 @@ contract OloBook is IOloBook, OloBookBase {
         ops[posAt + 1] = bytes1(uint8(landed >> 16));
         ops[posAt + 2] = bytes1(uint8(landed >> 8));
         ops[posAt + 3] = bytes1(uint8(landed));
+    }
+
+    /// @notice A TAKE op on the stream's current market, with or without REST: its walk (and a rest's place) runs in
+    /// OloBookExt (`multicallTake`, under the lock marked LOCK_TAKE_OP for the call), and the taker's flows it returns,
+    /// a rest's escrow included, join the ledger, settled with the stream's other flows.
+    /// @dev Under LOCK_TAKE_OP the extension settles nothing (its `_settleTake` returns), so what its walk fills is
+    /// paid by the flows booked here and by nothing else. Three things keep a fill from going unpaid, and a change to
+    /// the op keeps each. The lock reads LOCK_TAKE_OP for the delegatecall alone: it is set back to 1 as soon as the
+    /// flows are decoded, so a token or a pay callback called while the stream settles finds `multicallTake` Locked,
+    /// as it finds every entry (`test_multicall_take_is_locked_while_the_stream_settles`). Inside the delegatecall
+    /// the walk and a rest's place call nothing but a proprietary market's policy, by a static call, which can write
+    /// nothing: a call back into `multicallTake` from there fills no order
+    /// (`test_a_call_back_from_inside_a_take_op_moves_nothing`). And `multicallTake` and `_takeRestOp` pass
+    /// `_finishTake` no escrow: its branch for a take that filled nothing debits or pulls the escrow itself, past
+    /// `_settleTake`, so a rest's escrow comes back in the flows instead.
+    function _takeOp(Stream memory stream, Ledger memory ledger, bytes calldata data, uint256 opAt)
+        internal
+        returns (uint256 len)
+    {
+        uint256 opWord = uint256(bytes32(data[opAt:]));
+        uint256 i = (opWord >> OP_MARKET_AT) & 0xff;
+        if (i != stream.marketIndex) _switchMarket(stream, data, i);
+        // the op's 29 bytes, then its list (bytes 27-28 its length)
+        len = 29 + uint16(opWord >> OP_TAKE_LIST_AT);
+        if (opAt + len > data.length) revert BadOp();
+        bytes calldata op = data[opAt:opAt + len];
+        // OloBookExt.multicallTake's calldata: its selector, the stream's C and the op's bytes as they are; it returns the
+        // taker's two flows, or reverts as it gave it
+        _locked = LOCK_TAKE_OP;
+        (bool ok, bytes memory ret) =
+            ext.delegatecall(abi.encodePacked(bytes4(uint32(MULTICALL_TAKE)), MarketWord.unwrap(stream.c), op));
+        if (!ok) {
+            // the extension's revert passed on as it came: the block reads `ret` (the delegatecall's return data, which
+            // Solidity copied) within its allocation, its length word and its bytes, writes nothing and ends the frame
+            assembly ("memory-safe") {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
+        (int256 quoteFlow, int256 baseFlow) = abi.decode(ret, (int256, int256));
+        _locked = 1;
+        // nothing filled and nothing rested, nothing to book (and a return that keeps the op out of the multicall's
+        // loop: via-IR inlines no function with an early return); a sell that rests and fills nothing books its escrow
+        // alone, quote 0
+        if (quoteFlow == 0 && baseFlow == 0) return len;
+        _ledgerFlows(ledger, stream.acctKeys, quoteFlow, baseFlow);
     }
 
     /// @notice A DEPOSIT or WITHDRAW op: the amount moves between the wallet and the caller's account of the token, one
@@ -489,7 +537,7 @@ contract OloBook is IOloBook, OloBookBase {
 
     // ------------------------------------------------------------------- views
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function balanceOf(uint256 id, address owner) external view returns (uint256) {
         // an id past the registry's 32 bits would spill into the owner's bits and read another owner's account
         if (id >> KEY_BITS != 0) revert UnknownToken();
@@ -497,7 +545,7 @@ contract OloBook is IOloBook, OloBookBase {
         return AccountLib.amountOf(_accounts[OloSlots.ownedKey(id, owner)]);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function orderOf(MarketWord c, uint32 pos)
         external
         view
@@ -509,7 +557,7 @@ contract OloBook is IOloBook, OloBookBase {
         return (word.tickOf(), word.openOf() * unit, word.filledOf() * unit, word.isBidOf(), word.ownerOf());
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function makerShareOf(MarketWord c) external view returns (uint16 makerBps, bool listed, bool active) {
         MarketWord cur = _market(c.marketId());
         if (!cur.isSet() || (MarketWord.unwrap(cur) ^ MarketWord.unwrap(c)) & C_KEY_MASK != 0) {
@@ -523,7 +571,7 @@ contract OloBook is IOloBook, OloBookBase {
         return (0, true, false);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     /// @dev Named for its selector (0xfae51ae8), which sorts after every hot entry's.
     function pairDefaultsOf(address tokenA, address tokenB)
         external
@@ -545,12 +593,12 @@ contract OloBook is IOloBook, OloBookBase {
         return (uint24(floor), globalFeeFloor, floorSet, uint16(share), globalMakerBps, shareSet);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function orderWord(MarketWord c, uint32 pos) external view returns (uint256) {
         return OloSlots.load(OloSlots.orderSlot(c, pos));
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function batchOf(MarketWord c, address maker, uint16 slot) external view returns (uint256 word, uint256 set) {
         uint256 key = OloSlots.batchSlot(c, maker, slot);
         unchecked {
@@ -559,105 +607,44 @@ contract OloBook is IOloBook, OloBookBase {
         }
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function configOf(uint32 marketId) external view returns (MarketWord) {
         return _market(marketId);
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function marketIdGivenListingWord(MarketWord params) external view returns (uint32) {
         return uint32(OloSlots.load(OloSlots.listingSlot(params)));
     }
 
-    /// @inheritdoc IOloBook
+    /// @inheritdoc IOloBookCore
     function listingFeeCurrent() external view returns (uint80) {
         return listingFee;
     }
 
     // ====================================================== run in OloBookExt
 
-    /// @inheritdoc IOloBookExt
+    /// @notice Every selector OloBook does not define (the admin, pre-warming, flash, release and multicall TAKE op
+    /// entries) runs in OloBookExt on this storage; one it does not define either reverts there. Not payable: a call
+    /// carrying the native currency reverts here; the two listings, which send a fee, have payable stubs below.
+    /// @dev The fallback rather than a stub each: it runs only once every selector of this contract has missed, so it
+    /// costs no entry a comparison, it decodes nothing, and it holds the extension's entries in a few bytes, which the
+    /// multicall TAKE op needs (a stub each took 1,026 bytes more, measured 2026-11-29).
+    fallback() external {
+        _delegate();
+    }
+
+    /// @notice `IOloBookExt.listMarketQuote`, forwarded: payable, as a listing sends its fee (the fallback is not).
     function listMarketQuote(address, address, uint24, uint8, uint96, uint16) external payable returns (uint32) {
         _delegate();
     }
 
-    /// @inheritdoc IOloBookExt
-    function setCurrentListingFee(uint80) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function setFeeRecipient(address) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function collectFees(address) external returns (uint256) {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function warmPool(uint32, uint32, uint256) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function setMarketFee(uint256, uint24, uint64) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function setGlobalFeeFloor(uint32) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function setPairFeeFloor(address, address, uint32, bool) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function setGlobalMakerShare(uint24) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function setPairMakerShare(address, address, uint40, bool) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function setMarketMakerShare(uint256, uint48) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
+    /// @notice `IOloBookExt.listMarketQuoteProprietary`, forwarded: payable, as `listMarketQuote`.
     function listMarketQuoteProprietary(address, address, uint24, uint8, uint96, uint16, address)
         external
         payable
         returns (uint32)
     {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function setProprietaryListingAllowed(address, bool) external {
-        _delegate();
-    }
-
-    /// @inheritdoc IOloBookExt
-    function flash(address, uint256, bytes calldata) external {
-        _delegate();
-    }
-
-    /// @notice `IOloBookRelease.settlePositionToAddress` (0xffff91db), forwarded to OloBookExt; any other call that
-    /// names no entry reverts, with no data, as without a fallback. Not payable: a call carrying the native currency
-    /// reverts.
-    /// @dev A fallback rather than a stub: a stub's decoding of `to` moved the address check out of line for every
-    /// entry that takes an address (about 30 gas each, measured). The fallback runs only once every selector has
-    /// missed, so it costs no entry a comparison, and it decodes nothing.
-    fallback() external {
-        if (msg.sig != IOloBookRelease.settlePositionToAddress.selector) revert();
         _delegate();
     }
 

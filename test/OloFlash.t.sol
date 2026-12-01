@@ -6,6 +6,7 @@ import {Vm} from "forge-std/Vm.sol";
 import {OloBase} from "./OloBase.sol";
 import {OloOps} from "./OloOps.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBook} from "../src/interfaces/IOloBook.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
 import {IOloBookExt} from "../src/interfaces/IOloBookExt.sol";
@@ -27,7 +28,7 @@ contract FlashBorrower is IOloFlashCallback {
 
     error NotBook();
 
-    OloBook public immutable book;
+    IOloBook public immutable book;
     address public seenSender;
     address public seenToken;
     uint256 public seenAmount;
@@ -35,7 +36,7 @@ contract FlashBorrower is IOloFlashCallback {
     uint256 public callbacks;
     uint256 public caught;
 
-    constructor(OloBook book_) {
+    constructor(IOloBook book_) {
         book = book_;
     }
 

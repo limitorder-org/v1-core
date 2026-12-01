@@ -6,7 +6,7 @@ import {OloBase} from "./OloBase.sol";
 import {OloOps} from "./OloOps.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {OloBook} from "../src/OloBook.sol";
-import {IOloBook} from "../src/interfaces/IOloBook.sol";
+import {IOloBook, IOloBookCore} from "../src/interfaces/IOloBook.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
 import {IOloBookExt} from "../src/interfaces/IOloBookExt.sol";
@@ -76,7 +76,7 @@ contract OloMakerShareTest is OloBase {
     function test_deployed_global_share_is_zero() public {
         bool hirun = vm.exists(BOOK) && vm.exists(EXT);
         address ext = hirun ? vm.deployCode(EXT) : vm.deployCode("OloBookExt.sol:OloBookExt");
-        OloBook bare = OloBook(
+        IOloBook bare = IOloBook(
             hirun
                 ? vm.deployCode(BOOK, abi.encode(address(this), ext, 0))
                 : vm.deployCode("OloBook.sol:OloBook", abi.encode(address(this), ext, 0))
@@ -464,17 +464,17 @@ contract OloMakerShareTest is OloBase {
     /// call. Pinned, so a rename that moves one is seen.
     function test_cold_selectors_sort_after_hot_entries() public pure {
         bytes4[11] memory hot = [
-            IOloBook.cancel.selector,
-            IOloBook.place.selector,
-            IOloBook.deposit.selector,
-            IOloBook.takeThenRest.selector,
-            IOloBook.modify.selector,
-            IOloBook.manageBatchSubs.selector,
-            IOloBook.take.selector,
-            IOloBook.multicall.selector,
-            IOloBook.claim.selector,
-            IOloBook.withdrawTo.selector,
-            IOloBook.withdraw.selector
+            IOloBookCore.cancel.selector,
+            IOloBookCore.place.selector,
+            IOloBookCore.deposit.selector,
+            IOloBookCore.takeThenRest.selector,
+            IOloBookCore.modify.selector,
+            IOloBookCore.manageBatchSubs.selector,
+            IOloBookCore.take.selector,
+            IOloBookCore.multicall.selector,
+            IOloBookCore.claim.selector,
+            IOloBookCore.withdrawTo.selector,
+            IOloBookCore.withdraw.selector
         ];
         uint32 lastHot;
         for (uint256 i; i < hot.length; ++i) {
@@ -488,7 +488,7 @@ contract OloMakerShareTest is OloBase {
             IOloBookExt.setGlobalFeeFloor.selector,
             IOloBookExt.setPairFeeFloor.selector,
             IOloBookExt.setMarketFee.selector,
-            IOloBook.pairDefaultsOf.selector,
+            IOloBookCore.pairDefaultsOf.selector,
             IOloBookExt.listMarketQuote.selector
         ];
         bytes4[8] memory pinned = [

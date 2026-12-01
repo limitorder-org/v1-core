@@ -4,7 +4,9 @@ pragma solidity ^0.8.8;
 
 /// @title OloBook's errors, events and listing state, shared by the OLO EVM contract and its extension
 interface IOloBookBase {
-    /// @notice Thrown when a call re-enters the contract while a call that moves tokens holds the lock
+    /// @notice Thrown when a call re-enters the contract while a call that moves tokens holds the lock, and when the
+    /// extension's `multicallTake`, a multicall TAKE op's walk, is called by anything but the OLO EVM contract's
+    /// `multicall` running that op
     error Locked();
 
     /// @notice Thrown when an entry that rests an order by the market's key (a place, a takeThenRest's rest, a batch
@@ -37,8 +39,9 @@ interface IOloBookBase {
     /// one; a lift moves it to the global one)
     error FeeStepTooLarge();
 
-    /// @notice Thrown when a maker's tick (a place's, a modify's, a batch order's, a takeThenRest's limit with a
-    /// remainder) is below the makers' floor 3,600,000 (decade 4), above 66,599,999, or off the market's spacing
+    /// @notice Thrown when a maker's tick (a place's, a modify's, a batch order's, a takeThenRest's limit or a
+    /// multicall TAKE op's REST limit with a remainder) is below the makers' floor 3,600,000 (decade 4), above
+    /// 66,599,999, or off the market's spacing; and when a TAKE op's REST limit is past 26 bits, whatever is left
     error TickOutOfRange();
 
     /// @notice Thrown when an order's amount (as stored, units x 10^q) is zero or worth less than the market's minQuote
@@ -50,7 +53,7 @@ interface IOloBookBase {
     error ZeroSize();
 
     /// @notice Thrown when an entry's flags (a place's, a cancel's, claim's or modify's, a batch's, a multicall's), a
-    /// take's mode or a multicall PLACE's side byte carry bits that mean nothing
+    /// take's mode, a multicall PLACE's side byte or a multicall TAKE op's flags carry bits that mean nothing
     error BadFlags();
 
     /// @notice Thrown when a take list is malformed: a segment header cut short (a list of 1 or 2 bytes), a segment of
@@ -89,8 +92,9 @@ interface IOloBookBase {
     /// entry's tick: a fee of 999,939 ppm or more
     error AmountOverflow();
 
-    /// @notice Thrown when a multicall stream is malformed: an unknown op, a truncated op, a market index past the
-    /// header, or a token id no listing registered
+    /// @notice Thrown when a multicall stream is malformed: an unknown op, a truncated op (a TAKE op whose list runs
+    /// past the stream too), a TAKE op after any other op, a market index past the header, or a token id no listing
+    /// registered
     error BadOp();
 
     /// @notice Thrown when a multicall touches more accounts than its ledger holds
@@ -156,7 +160,8 @@ interface IOloBookBase {
     /// there (IOloMarketPolicy)
     error NotAdmitted();
 
-    /// @notice Emitted when an order rests in a pool position (by `place` or the rest of `takeThenRest`)
+    /// @notice Emitted when an order rests in a pool position by `place`, by the rest of `takeThenRest` or by the rest
+    /// of a multicall TAKE op with REST (a multicall's PLACE ops are logged by its Ops event)
     /// @param maker The order's owner
     /// @param packed tick 0-25 | isBid 26 | q 27-31 | amount 32-143 (base wei, as stored: units x 10^q) | position
     /// 144-175 | market key 176-223: the version the order rests in 176-191, the market id 192-223 (C's top 48 bits;
@@ -180,10 +185,11 @@ interface IOloBookBase {
     /// @param amount The proceeds, without the maker's part of the fee
     event Claimed(address indexed maker, uint256 packed, uint256 amount);
 
-    /// @notice Emitted once per multicall, with its op stream as it ran
+    /// @notice Emitted once per multicall, with its op stream as it ran, after the Take events of its TAKE ops; not by
+    /// a stream of TAKE ops alone, whose Take events log it
     /// @param maker The caller
-    /// @param ops The stream, header included; a PLACE that probed past busy positions shows the position it landed
-    /// in
+    /// @param ops The stream, header included, its TAKE ops too (each logged already by its Take event and, with
+    /// REST, its rest's Placed); a PLACE that probed past busy positions shows the position it landed in
     event Ops(address indexed maker, bytes ops);
 
     /// @notice Emitted once per take that fills anything
