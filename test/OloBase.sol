@@ -6,6 +6,7 @@ import {Test} from "forge-std/Test.sol";
 import {console2} from "forge-std/console2.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBook} from "../src/interfaces/IOloBook.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {OloOps} from "./OloOps.sol";
 import {MarketLib} from "../src/types/Market.sol";
@@ -23,7 +24,7 @@ abstract contract OloBase is Test {
     string internal constant BOOK = "out-hirun/OloBook.sol/OloBook.json";
     string internal constant EXT = "out-hirun/OloBookExt.sol/OloBookExt.json";
 
-    OloBook book;
+    IOloBook book;
     MockERC20 base;
     MockERC20 quote;
     uint32 m;
@@ -116,7 +117,7 @@ abstract contract OloBase is Test {
         }
         address ext = hirun ? vm.deployCode(EXT) : vm.deployCode("OloBookExt.sol:OloBookExt");
         // born with no global fee floor: the suites list at the fees they test (OloMarketFee tests a floor at birth)
-        book = OloBook(
+        book = IOloBook(
             hirun
                 ? vm.deployCode(BOOK, abi.encode(address(this), ext, 0))
                 : vm.deployCode("OloBook.sol:OloBook", abi.encode(address(this), ext, 0))

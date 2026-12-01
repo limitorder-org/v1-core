@@ -387,6 +387,71 @@ contract OloProprietaryTest is OloBase {
         assertEq(rested, 2 * LOT);
     }
 
+    /// A multicall TAKE op asks as `take` does, for the caller as a taker, under a header word that is the market's
+    /// key and under one that is its C: a maker-only role and a stranger are refused, nothing filled, and the taker is
+    /// asked once an op (the maker filled is not asked).
+    function test_a_take_op_needs_the_taker_admitted() public {
+        address a = _admittedMaker();
+        uint32 pa = _placeP(a, T, false, 3 * LOT);
+        bytes memory op = OloOps.takeOp(0, true, 0, LOT, 0, OloOps.poolList(OloOps.poolEntry(pa, T)));
+        bytes memory underC = abi.encodeCall(book.multicall, (0, bytes.concat(OloOps.header(pc), op)));
+        bytes memory underK = abi.encodeCall(book.multicall, (0, bytes.concat(OloOps.header(pk), op)));
+
+        address c2 = _maker(); // a maker-only role, funded: only the policy stops its take
+        policy.set(c2, true, false);
+        _refused(c2, underC, IOloBookBase.NotAdmitted.selector);
+        _refused(c2, underK, IOloBookBase.NotAdmitted.selector);
+        _refused(address(0x7777), underC, IOloBookBase.NotAdmitted.selector);
+        (, uint256 open,,,) = book.orderOf(pc, pa);
+        assertEq(open, 3 * LOT, "nothing filled");
+
+        vm.expectCall(address(policy), _admittedCall(taker, false), 2);
+        vm.expectCall(address(policy), _admittedCall(a, true), 0);
+        _ok(taker, underC);
+        _ok(taker, underK);
+        (, open,,,) = book.orderOf(pc, pa);
+        assertEq(open, LOT);
+    }
+
+    /// A TAKE op with REST asks as `takeThenRest` does: for the taker before the fills, and for the maker only when
+    /// something rests. A taker-only role whose remainder would rest is refused, the fills undone, under either
+    /// header word; one whose amount fills whole is asked once, as a taker; admitted both ways it fills and rests,
+    /// asked once each way.
+    function test_a_take_op_with_rest_asks_the_taker_then_the_maker() public {
+        address a = _admittedMaker();
+        uint32 pa = _placeP(a, T, false, 3 * LOT);
+        bytes memory list = OloOps.poolList(OloOps.poolEntry(pa, T));
+        uint32 rp = _pos();
+        bytes memory whole = OloOps.takeRestOp(0, true, 0, LOT, T, rp, list);
+        bytes memory left = OloOps.takeRestOp(0, true, 0, 5 * LOT, T, rp, list);
+
+        _refused(
+            taker,
+            abi.encodeCall(book.multicall, (0, bytes.concat(OloOps.header(pc), left))),
+            IOloBookBase.NotAdmitted.selector
+        );
+        _refused(
+            taker,
+            abi.encodeCall(book.multicall, (0, bytes.concat(OloOps.header(pk), left))),
+            IOloBookBase.NotAdmitted.selector
+        );
+        (, uint256 open,,,) = book.orderOf(pc, pa);
+        assertEq(open, 3 * LOT, "nothing filled");
+
+        vm.expectCall(address(policy), _admittedCall(taker, false), 2);
+        vm.expectCall(address(policy), _admittedCall(taker, true), 1);
+        _ok(taker, abi.encodeCall(book.multicall, (0, bytes.concat(OloOps.header(pc), whole))));
+        assertEq(book.orderWord(pc, rp), 0, "nothing rested");
+        policy.set(taker, true, true);
+        _ok(taker, abi.encodeCall(book.multicall, (0, bytes.concat(OloOps.header(pc), left))));
+        bool isBid;
+        address owner;
+        (, open,, isBid, owner) = book.orderOf(pc, rp);
+        assertEq(open, 3 * LOT, "the 2 lots left filled, 3 rested");
+        assertTrue(isBid);
+        assertEq(owner, taker);
+    }
+
     /// The entries that only leave never ask: with the policy refusing the maker either way, it cancels and claims pool orders and batch sub-orders, by the entries and the multicall, and withdraws.
     function test_leaving_never_asks() public {
         address a = _admittedMaker();

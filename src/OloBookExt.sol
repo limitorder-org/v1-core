@@ -6,12 +6,14 @@ import {OloBookBase} from "./base/OloBookBase.sol";
 import {IOloBookExt} from "./interfaces/IOloBookExt.sol";
 import {IOloBookRelease} from "./interfaces/IOloBookRelease.sol";
 import {IOloFlashCallback} from "./interfaces/IOloFlashCallback.sol";
-import {AccountLib, BatchLib, OloSlots, PoolLib, PoolWord, SET_USED} from "./OloTypes.sol";
+import {AccountLib, BatchLib, OloSlots, PoolLib, PoolWord, SET_USED, TICK_FIELD} from "./OloTypes.sol";
+import {OloMath} from "./libraries/OloMath.sol";
 import {PriceGrid} from "./libraries/PriceGrid.sol";
 import {SafeTransfer} from "./libraries/SafeTransfer.sol";
 import {
     C_FEE_PPM,
     C_FEE_PPM_FIELD,
+    C_KEY_MASK,
     C_MAKER_BPS,
     C_MAKER_BPS_FIELD,
     C_MARKET_ID,
@@ -25,12 +27,14 @@ import {MarketWord} from "./interfaces/MarketWord.sol";
 using MarketLib for MarketWord;
 
 /// @title OloBookExt
-/// @notice Delegatecall extension of OloBook holding the cold entries: listing, admin, pre-warming and flash. It is
-/// meant to run in the OLO EVM contract's storage only. Called directly it acts on its own storage, which the contract
-/// never reads: its owner is zero, so the admin entries revert; listMarketQuote and warmPool write its own slots,
-/// harmlessly; collectFees(address(0)) sends any native coin forced into it to its fee recipient, which is zero; and
-/// flash finds no token in its own registry (unless one was listed there) and would call back from its own address,
-/// which a callback that checks the OLO EVM contract's refuses.
+/// @notice Delegatecall extension of OloBook holding the cold entries (listing, admin, pre-warming, flash and a
+/// release paid to an address) and a multicall TAKE op's walk (`multicallTake`). It is meant to run in the OLO EVM
+/// contract's storage only. Called directly it acts on its own storage, which the contract never reads: its owner is
+/// zero, so the admin entries revert; listMarketQuote and warmPool write its own slots, harmlessly;
+/// collectFees(address(0)) sends any native coin forced into it to its fee recipient, which is zero; flash finds no
+/// token in its own registry (unless one was listed there) and would call back from its own address, which a callback
+/// that checks the OLO EVM contract's refuses; settlePositionToAddress finds no order; and multicallTake is Locked, as
+/// its own lock never reads LOCK_TAKE_OP.
 contract OloBookExt is IOloBookExt, IOloBookRelease, OloBookBase {
     // ------------------------------------------------------------------- admin
     // Every entry that writes checks the reentrancy lock, so none runs inside another call's token transfer.
@@ -258,6 +262,99 @@ contract OloBookExt is IOloBookExt, IOloBookRelease, OloBookBase {
         // the repayment: the account holds the amount again, or the whole call reverts (InsufficientBalance)
         _debit(id, amount);
         emit Flash(msg.sender, token, amount);
+    }
+
+    // ------------------------------------------------------- multicall TAKE op
+
+    /// @notice A multicall TAKE op's walk, for OloBook's `multicall` alone (it marks `_locked` LOCK_TAKE_OP around
+    /// the delegatecall; any other caller is Locked): `take`'s walk over `list` in version `c`, fill-or-kill and the Take
+    /// event as `take`'s, settled by nothing here: the taker's flows are returned, signed, for the multicall's ledger.
+    /// The walk runs here so that OloBook's own take keeps one shape (a second caller of the walk in OloBook cost every
+    /// take about 110 gas, measured 2026-11-23). An op with REST is `_takeRestOp`'s.
+    function multicallTake() external returns (int256 quoteFlow, int256 baseFlow) {
+        if (_locked != LOCK_TAKE_OP) revert Locked();
+        // the calldata OloBook builds: the selector, C, then the op's bytes as the multicall holds them (op 29 | list)
+        MarketWord c = MarketWord.wrap(uint256(bytes32(msg.data[4:])));
+        uint256 opWord = uint256(bytes32(msg.data[36:]));
+        bytes calldata list = msg.data[65:];
+        if (c.isProprietary()) _admit(c.marketId(), false);
+        uint256 flags = uint8(opWord >> OP_TAKE_FLAGS_AT);
+        if (flags & OP_TAKE_REST != 0) return _takeRestOp(c, opWord, flags, list);
+        uint256 mode = flags & 0xfe;
+        if (mode & ~uint256(TAKE_QUOTE | TAKE_FOK) != 0) revert BadFlags();
+        uint256 amount = uint112(opWord >> OP_TAKE_AMOUNT_AT);
+        Walk memory walk;
+        walk.remaining = mode & TAKE_QUOTE != 0 ? type(uint256).max : amount;
+        walk.c = c;
+        walk.buyBase = flags & 1 != 0;
+        walk.amount = amount;
+        walk.maxLeft = uint80(opWord >> OP_TAKE_MAX_LEFT_AT);
+        walk.mode = mode;
+        _takeFills(walk, list);
+        (uint256 baseAmount, uint256 quoteAmount) = _finishTake(walk, 0);
+        // both below 2^235 (OloBookTakes' note 3)
+        if (walk.buyBase) return (-int256(quoteAmount), int256(baseAmount));
+        return (int256(quoteAmount), -int256(baseAmount));
+    }
+
+    /// @notice A TAKE op with REST (OloBookTakes' layout): `takeThenRest`'s fills and rest, settled by nothing here:
+    /// the fills' flows and the rest's escrow (the token the take pays, as there) are returned, signed, for the
+    /// multicall's ledger. The fills are in version `c`; the rest in the market's current version, the caller
+    /// admitted again as a maker. Logs the Take event, then the rest's Placed, as `takeThenRest` does.
+    function _takeRestOp(MarketWord c, uint256 opWord, uint256 flags, bytes calldata list)
+        internal
+        returns (int256 quoteFlow, int256 baseFlow)
+    {
+        if (flags & ~uint256(1 | OP_TAKE_REST | TAKE_PROBES) != 0) revert BadFlags();
+        uint256 amount = uint112(opWord >> OP_TAKE_AMOUNT_AT);
+        Walk memory walk;
+        walk.remaining = amount;
+        walk.c = c;
+        walk.buyBase = flags & 1 != 0;
+        walk.amount = amount;
+        _takeFills(walk, list);
+        // a limit past 26 bits is no tick: refused whatever is left (below them `_restsAt` values any tick safely, and
+        // a remainder checks the limit is a maker's below)
+        uint256 tick = uint32(opWord >> OP_REST_TICK_AT);
+        if (tick > TICK_FIELD) revert TickOutOfRange();
+        (uint256 q, uint256 units, uint256 stored, bool rests) = _restsAt(c, tick, walk.remaining);
+        if (walk.remaining != 0 && !c.makerTick(tick)) revert TickOutOfRange();
+        uint256 escrow;
+        uint256 landed;
+        uint256 placed;
+        MarketWord cur;
+        if (rests) {
+            if (c.isProprietary()) _admit(c.marketId(), true);
+            cur = _current(MarketWord.wrap(MarketWord.unwrap(c) & C_KEY_MASK));
+            (landed,, escrow, placed) = _placeOp(
+                cur,
+                walk.buyBase,
+                tick,
+                q,
+                units,
+                stored,
+                uint32(opWord >> OP_REST_POS_AT),
+                uint8(flags & TAKE_PROBES),
+                _acctKeys(cur)
+            );
+        }
+        // escrow 0: the rest's escrow joins the flows returned, never `_finishTake`'s own debit or pull
+        (uint256 baseAmount, uint256 quoteAmount) = _finishTake(walk, 0);
+        if (rests) emit Placed(msg.sender, _eventWord(cur.marketKey(), placed, stored, landed));
+        // all below 2^235 (OloBookTakes' note 3), the escrow too
+        if (walk.buyBase) return (-int256(quoteAmount + escrow), int256(baseAmount));
+        return (int256(quoteAmount), -int256(baseAmount + escrow));
+    }
+
+    /// @notice A take's settlement, as OloBookTakes' does it, except under a multicall TAKE op (`_locked`
+    /// LOCK_TAKE_OP, which `multicallTake` requires): the multicall books the taker's side in its ledger, so nothing
+    /// settles here. OloBook's own takes never run this override: it is the extension's.
+    function _settleTake(uint256 settle, uint256 keyIn, uint256 amountIn, uint256 keyOut, uint256 amountOut)
+        internal
+        override
+    {
+        if (_locked == LOCK_TAKE_OP) return;
+        super._settleTake(settle, keyIn, amountIn, keyOut, amountOut);
     }
 
     // ------------------------------------------------------------- pre-warming

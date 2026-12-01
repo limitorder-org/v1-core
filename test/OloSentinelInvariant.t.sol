@@ -7,6 +7,7 @@ import {OloSentinelBase} from "./OloSentinelBase.sol";
 import {IOloSentinel} from "../sentinel/IOloSentinel.sol";
 import {IOloBookExt} from "../src/interfaces/IOloBookExt.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBook} from "../src/interfaces/IOloBook.sol";
 import {MarketLib} from "../src/types/Market.sol";
 import {MarketWord} from "../src/interfaces/MarketWord.sol";
 
@@ -19,7 +20,7 @@ contract SentinelHandler is Test {
     uint256 constant STEP = 10_000;
 
     IOloSentinel immutable sentinel;
-    OloBook immutable book;
+    IOloBook immutable book;
     address immutable guardian;
     address immutable tokenA;
     address immutable tokenB;
@@ -34,7 +35,7 @@ contract SentinelHandler is Test {
     /// The fee's (or floor's) largest move in one run, ppm.
     uint256 public maxStep;
 
-    constructor(IOloSentinel s, OloBook b, address g, address ta, address tb, uint32[] memory ms) {
+    constructor(IOloSentinel s, IOloBook b, address g, address ta, address tb, uint32[] memory ms) {
         sentinel = s;
         book = b;
         guardian = g;

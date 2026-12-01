@@ -31,6 +31,40 @@ library OloOps {
         return abi.encodePacked(uint8(1), ci, uint32(tick), uint8((isBid ? 1 : 0) | (k << 4)), uint112(amount), pos);
     }
 
+    /// TAKE: c u8 | flags u8 (bit 0 buyBase, QUOTE 0x02, FOK 0x80) | amount u112 | maxLeft u80 | len u16 | list.
+    function takeOp(uint8 ci, bool buyBase, uint8 mode, uint256 amount, uint256 maxLeft, bytes memory list)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodePacked(
+            uint8(7), ci, uint8(mode | (buyBase ? 1 : 0)), uint112(amount), uint80(maxLeft), uint16(list.length), list
+        );
+    }
+
+    /// TAKE with REST: flags 0x04 | probes << 4 | buyBase, and in maxLeft's bytes the limit tick u32 | pos u32 | 0 u16.
+    function takeRestOp(
+        uint8 ci,
+        bool buyBase,
+        uint8 probes,
+        uint256 amount,
+        uint256 tick,
+        uint32 pos,
+        bytes memory list
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            uint8(7),
+            ci,
+            uint8(0x04 | (probes << 4) | (buyBase ? 1 : 0)),
+            uint112(amount),
+            uint32(tick),
+            pos,
+            uint16(0),
+            uint16(list.length),
+            list
+        );
+    }
+
     function cancel(uint8 ci, uint32 pos) internal pure returns (bytes memory) {
         return abi.encodePacked(uint8(2), ci, pos);
     }

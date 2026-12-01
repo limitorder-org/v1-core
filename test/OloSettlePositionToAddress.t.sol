@@ -322,10 +322,10 @@ contract OloSettlePositionToAddressTest is OloBase {
 
     // ------------------------------------------------------------------ the fallback
 
-    /// The fallback forwards settlePositionToAddress's selector alone: any other unknown call, a call shorter than a
-    /// selector, an empty one, and one carrying the native currency revert with no data, as they did without a
-    /// fallback.
-    function test_fallback_forwards_only_release() public {
+    /// The fallback forwards every selector the OLO EVM contract lacks to the extension: one the extension lacks too, a
+    /// call shorter than a selector, an empty one, and one carrying the native currency revert with no data, as they
+    /// did without a fallback.
+    function test_fallback_reverts_what_neither_contract_takes() public {
         bytes[4] memory calls = [
             abi.encodeWithSelector(bytes4(0xdeadbeef), 1, 2, 3),
             bytes(hex"ffff91"),

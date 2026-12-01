@@ -23,7 +23,7 @@ interface IOloMarketPolicy {
     /// @param who The caller of the OLO EVM contract's entry: the maker or the taker of record
     /// @param isMaker True for an entry that rests an order or changes a resting one (a place, a modify, a batch post,
     /// replace or modify, the first PLACE or MODIFY of each run of a multicall's ops in the market, a takeThenRest's
-    /// rest); false for a take and a takeThenRest's fills
+    /// rest or a multicall TAKE op's with REST); false for a take, a takeThenRest's fills and a multicall TAKE op's
     /// @return Whether the OLO EVM contract lets the call go on
     function admitted(uint32 marketId, address who, bool isMaker) external view returns (bool);
 }

@@ -8,6 +8,7 @@ import {OloBase} from "./OloBase.sol";
 import {OloOps} from "./OloOps.sol";
 import {U512, Wide} from "./utils/Wide.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBook} from "../src/interfaces/IOloBook.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
 import {MarketLib} from "../src/types/Market.sol";
@@ -55,7 +56,7 @@ contract OloHandler is Test {
     uint256 public constant NSCAN = NPOS + MAX_PROBES;
     uint256 internal constant NSLOT = 2;
 
-    OloBook public book;
+    IOloBook public book;
     Mkt[] internal mkts; // every version of every market, the listings first
     mapping(uint32 marketId => uint256) internal latest; // each market's current version, its index in `mkts`
     address[3] public actors;
@@ -85,7 +86,7 @@ contract OloHandler is Test {
     // it), read from the slot's words before and after: all, older
     mapping(bytes32 => uint256) public batchSettles;
 
-    constructor(OloBook book_, address[3] memory actors_, MockERC20[] memory tokens_) {
+    constructor(IOloBook book_, address[3] memory actors_, MockERC20[] memory tokens_) {
         book = book_;
         actors = actors_;
         tokens = tokens_;

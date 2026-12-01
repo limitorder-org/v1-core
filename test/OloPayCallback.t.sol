@@ -5,6 +5,7 @@ pragma solidity 0.8.38;
 import {OloBase} from "./OloBase.sol";
 import {OloOps} from "./OloOps.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBook} from "../src/interfaces/IOloBook.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
 import {IOloPayCallback} from "../src/interfaces/IOloPayCallback.sol";
@@ -18,7 +19,7 @@ contract Payer is IOloPayCallback {
     error NotBook();
     error PayerRefused();
 
-    OloBook public immutable book;
+    IOloBook public immutable book;
     address public owner; // 0: pays from its own balance
     int256 public delta; // paid = amount + delta
     address public payIn; // 0: the token asked
@@ -33,7 +34,7 @@ contract Payer is IOloPayCallback {
     MarketWord public watchC;
     uint32 public watchPos;
 
-    constructor(OloBook book_) {
+    constructor(IOloBook book_) {
         book = book_;
     }
 

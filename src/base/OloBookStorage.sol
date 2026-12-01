@@ -126,6 +126,11 @@ abstract contract OloBookStorage is Owned2Step, IOloBookBase {
     /// emptied vault and repay them, worth less.
     address internal transient _flashToken;
 
+    /// @dev `_locked` while a multicall TAKE op's walk runs in OloBookExt (`multicallTake`): locked as 1 is, and the
+    /// one value that entry accepts. The walk settles nothing under it: `OloBook._takeOp` says what keeps a fill made
+    /// there from going unpaid.
+    uint256 internal constant LOCK_TAKE_OP = 2;
+
     function _checkUnlocked() internal view {
         if (_locked != 0) revert Locked();
     }

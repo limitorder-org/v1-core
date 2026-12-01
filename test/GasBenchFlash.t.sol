@@ -5,6 +5,7 @@ pragma solidity 0.8.38;
 import {OloBase} from "./OloBase.sol";
 import {OloOps} from "./OloOps.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBook} from "../src/interfaces/IOloBook.sol";
 import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
 import {IOloFlashCallback} from "../src/interfaces/IOloFlashCallback.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
@@ -12,9 +13,9 @@ import {MockERC20} from "./utils/MockERC20.sol";
 /// For the benches: one program loop on both paths (inside a flash, or with no flash) and no state of its own written,
 /// so a flash row less its funded twin is the flash alone.
 contract BenchBorrower is IOloFlashCallback {
-    OloBook public immutable book;
+    IOloBook public immutable book;
 
-    constructor(OloBook book_) {
+    constructor(IOloBook book_) {
         book = book_;
     }
 

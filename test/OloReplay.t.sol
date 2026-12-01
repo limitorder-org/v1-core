@@ -50,6 +50,7 @@ contract OloReplayTest is OloBase {
     // cancel, a batch operation, a multicall op under a header C), and multicall header entries that are a key K
     uint256 oldEvents;
     uint256 keyHeaders;
+    uint256 takeOpsSkipped; // TAKE ops an Ops stream carried, their Take events applied before it
     uint256 feeVersions; // MarketConfigSet events whose version moved the fee (the others moved the share)
 
     mapping(bytes32 => uint256) word; // keccak(marketId, pos)
@@ -203,6 +204,10 @@ contract OloReplayTest is OloBase {
                 (uint256 q, uint256 units) = _toUnits(_rd(d, p + 10, 112));
                 _modified(ms[uint8(d[p + 1])], _rd(d, p + 2, 32), _rd(d, p + 6, 32), q, units);
                 p += 24;
+            } else if (op == 7) {
+                // TAKE: its Take event (and a rest's Placed) came before this Ops event, applied already
+                p += 29 + _rd(d, p + 27, 16);
+                ++takeOpsSkipped;
             } else {
                 p += 21; // DEPOSIT, WITHDRAW: balances, read from the chain
             }
@@ -808,29 +813,68 @@ contract OloReplayTest is OloBase {
     }
 
     /// Over eight seeds the fuzz's steps reach events in older versions (fills, settles, batch operations, multicall
-    /// ops under a header C), multicall headers that are a key K and fee changes' versions, and the replay follows
-    /// them.
+    /// ops under a header C), multicall headers that are a key K, fee changes' versions and multicalls whose TAKE ops
+    /// lead other ops, and the replay follows them.
     function test_replay_fuzz_reaches_older_versions_and_key_headers() public {
         uint256 old;
         uint256 keys;
         uint256 fees;
+        uint256 takes;
         for (uint256 i; i < 8; ++i) {
             uint256 snap = vm.snapshotState();
             _fuzzRun(uint256(keccak256(abi.encode("replay reach", i))));
             old += oldEvents;
             keys += keyHeaders;
             fees += feeVersions;
+            takes += takeOpsSkipped;
             vm.revertToState(snap);
         }
         emit log_named_uint("events in older versions", old);
         emit log_named_uint("header entries that are a key", keys);
         emit log_named_uint("fee versions replayed", fees);
+        emit log_named_uint("TAKE ops ahead of other ops replayed", takes);
         assertGt(old, 0, "events in older versions");
         assertGt(keys, 0, "header keys");
         assertGt(fees, 0, "fee versions");
+        assertGt(takes, 0, "TAKE ops ahead of other ops");
     }
 
     MarketWord[] olderC; // the fuzz's older versions, both markets'
+
+    /// One or two TAKE ops leading a fuzz multicall, each in base mode, quote mode or with REST (at a maker tick in
+    /// position 0-11, 0-3 probes), over the list `_takeList` names in the header's version of its market: the caller's
+    /// own orders among them, which the stream's later ops may claim, cancel or modify, so the replay must apply the
+    /// Take events before the Ops event.
+    function _takeLead(uint256 seed, MarketWord m0, MarketWord m1, address[3] memory mk)
+        internal
+        view
+        returns (bytes memory lead)
+    {
+        uint256 n = 1 + (seed & 1);
+        for (uint256 j; j < n; ++j) {
+            seed = uint256(keccak256(abi.encode(seed, j)));
+            uint8 ci = uint8((seed >> 1) & 1);
+            bool buy = (seed >> 2) & 1 == 1;
+            bytes memory list = _takeList(ci == 0 ? m0 : m1, mk, buy);
+            uint256 kind = (seed >> 3) % 3;
+            if (kind == 2) {
+                lead = bytes.concat(
+                    lead,
+                    OloOps.takeRestOp(
+                        ci,
+                        buy,
+                        uint8((seed >> 5) % 4),
+                        _amount(seed >> 8),
+                        _tickAt(seed >> 24),
+                        uint32((seed >> 40) % 12),
+                        list
+                    )
+                );
+            } else {
+                lead = bytes.concat(lead, OloOps.takeOp(ci, buy, kind == 1 ? 0x02 : 0, _amount(seed >> 8), 0, list));
+            }
+        }
+    }
 
     /// One of `mc`'s market's older versions, picked by `r`; `mc` when the market has none.
     function _older(MarketWord mc, uint256 r) internal view returns (MarketWord) {
@@ -918,7 +962,15 @@ contract OloReplayTest is OloBase {
                 uint256 frozen = (MarketWord.unwrap(m0) != MarketWord.unwrap(c) ? 1 : 0)
                     | (MarketWord.unwrap(m1) != MarketWord.unwrap(c2) ? 2 : 0);
                 bytes memory hdr = abi.encodePacked(uint8(2), _hw(m0, seed >> 200), _hw(m1, seed >> 201));
-                try book.multicall(0, bytes.concat(hdr, _randomOps(seed >> 40, s, frozen))) {} catch {}
+                // half the streams led by TAKE ops (`_takeLead`). A TAKE op logs its Take (and a rest's Placed) as it
+                // runs, so a stream that reverts after one has logged them, and forge records a reverted call's logs
+                // too, which no chain keeps: the logs so far are applied first, and a reverted stream's dropped
+                if ((seed >> 210) & 1 == 1) hdr = bytes.concat(hdr, _takeLead(seed >> 212, m0, m1, mk));
+                _replay(vm.getRecordedLogs());
+                try book.multicall(0, bytes.concat(hdr, _randomOps(seed >> 40, s, frozen))) {}
+                catch {
+                    vm.getRecordedLogs();
+                }
             } else if (action == 5) {
                 // a post or a replace of 1 to 4 orders into slot 0-2, a ladder from T - 2S .. T + 2S
                 uint8 kind = (seed >> 56) & 1 == 1 ? OloOps.REPLACE : OloOps.POST;

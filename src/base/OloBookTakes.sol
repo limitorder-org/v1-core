@@ -163,6 +163,17 @@ abstract contract OloBookTakes is OloBookBatches {
     /// @dev The mode word's bits the settle reads: the settle bits, TAKE_PAY and the recipient.
     uint256 internal constant TAKE_SETTLE_WORD = (uint256(type(uint160).max) << TAKE_TO) | TAKE_PAY | TAKE_SETTLE;
 
+    // A multicall TAKE op's word (OloBook decodes the code, the market and the list's length; `multicallTake` the rest):
+    // op 0 | market 1 | flags 2 | amount 3-16 | maxLeft 17-26 | list length 27-28, then the list. Flags: bit 0 buyBase,
+    // QUOTE 0x02, FOK 0x80; or REST 0x04 with the rest's probes at bits 4-6, `takeThenRest`'s shape (base mode, no
+    // fill-or-kill), where maxLeft's bytes hold the limit tick (17-20, below 2^26) and the rest's position (21-24).
+    uint256 internal constant OP_TAKE_FLAGS_AT = 232;
+    uint256 internal constant OP_TAKE_AMOUNT_AT = 120;
+    uint256 internal constant OP_TAKE_MAX_LEFT_AT = 40;
+    uint256 internal constant OP_TAKE_REST = 0x04;
+    uint256 internal constant OP_REST_TICK_AT = 88;
+    uint256 internal constant OP_REST_POS_AT = 56;
+
     uint256 internal constant PPM = 1_000_000;
 
     /// @notice A take's parameters in memory, from the market's key K and its params word (the version taken is K and
@@ -244,7 +255,10 @@ abstract contract OloBookTakes is OloBookBatches {
     /// @notice The taker's side, `amountIn` from `keyIn`, `amountOut` to `keyOut`, by `settle`: the take's settle bits
     /// (WALLET 0x01, AUTO, CALLBACK), TAKE_PAY and its recipient (bits 96-255). A plain take's two shapes keep the paths they had, the accounts (no
     /// bits) and the wallet (WALLET alone); every other is `_settleAny`'s.
-    function _settleTake(uint256 settle, uint256 keyIn, uint256 amountIn, uint256 keyOut, uint256 amountOut) internal {
+    function _settleTake(uint256 settle, uint256 keyIn, uint256 amountIn, uint256 keyOut, uint256 amountOut)
+        internal
+        virtual
+    {
         if (settle == 0) {
             _debit(keyIn, amountIn);
             _credit(keyOut, amountOut);
