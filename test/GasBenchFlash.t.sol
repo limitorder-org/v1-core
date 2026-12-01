@@ -5,6 +5,7 @@ pragma solidity 0.8.38;
 import {OloBase} from "./OloBase.sol";
 import {OloOps} from "./OloOps.sol";
 import {OloBook} from "../src/OloBook.sol";
+import {IOloBookBase} from "../src/interfaces/IOloBookBase.sol";
 import {IOloFlashCallback} from "../src/interfaces/IOloFlashCallback.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 
@@ -132,15 +133,14 @@ contract GasBenchFlash is OloBase {
         _row("execute_empty");
     }
 
-    function test_flash_token_loan() public {
+    /// The credit withdrawn and deposited back, a loan of the token itself: refused since 2026-11-29 (FlashLocked: the
+    /// flashed token stays in the OLO EVM contract while the callback runs), so no row.
+    function test_flash_token_loan_is_refused() public {
         bytes[] memory p = new bytes[](2);
         p[0] = abi.encodeCall(book.withdraw, (address(quote), LOT));
         p[1] = abi.encodeCall(book.deposit, (address(quote), LOT));
-        uint256 wallet = quote.balanceOf(address(bb));
+        vm.expectRevert(IOloBookBase.FlashLocked.selector);
         bb.run(address(quote), LOT, abi.encode(p));
-        _row("flash_token_loan");
-        assertEq(book.balanceOf(quoteId, address(bb)), 0);
-        assertEq(quote.balanceOf(address(bb)), wallet);
     }
 
     /// The crossed pair, with no capital: a flash of the buy's cost.

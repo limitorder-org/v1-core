@@ -120,6 +120,12 @@ abstract contract OloBookStorage is Owned2Step, IOloBookBase {
     /// and clears itself at the transaction's end. A whole word: a packed bool would be read back before each write.
     uint256 internal transient _locked;
 
+    /// @dev The token a flash lends while its callback runs (`OloBookExt.flash`), else 0: no push sends it out
+    /// (`_push`), so the credit is spent inside the OLO EVM contract and repaid there. Out, it was all of the token the
+    /// contract holds: a borrower of a vault share's whole supply could redeem it, re-mint as many shares into the
+    /// emptied vault and repay them, worth less.
+    address internal transient _flashToken;
+
     function _checkUnlocked() internal view {
         if (_locked != 0) revert Locked();
     }

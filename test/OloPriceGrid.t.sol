@@ -291,8 +291,30 @@ contract OloPriceGridTest is OloBase {
         assertEq(PriceGrid.tickAtOrBelow(type(uint256).max, 0), MAX);
         // 2^256 - 1 is 1.15792... x 10^77: at 10^-110 it is 115,792.08... x 10^-38, decade 5
         assertEq(PriceGrid.tickAtOrBelow(type(uint256).max, -110), PriceGrid.tickOf(5, 115_792));
+        // the clamps before the exponent moves: 10^-115 still meets the grid (1.15792... x 10^-38, decade 0), 10^-116
+        // is below it whatever the mantissa, 10^36 past it whatever the mantissa
+        assertEq(PriceGrid.tickAtOrBelow(type(uint256).max, -115), PriceGrid.tickOf(0, 115_792), "decade 0");
+        assertEq(PriceGrid.tickAtOrBelow(type(uint256).max, -116), MIN, "below P(1) for any mantissa");
+        assertEq(PriceGrid.tickAtOrBelow(999_999, 35), MAX, "9.99999e40");
+        // exponents at int256's ends clamp; the first three overflowed before the clamps
+        assertEq(PriceGrid.tickAtOrBelow(100_000, type(int256).max), MAX, "6 figures: no normalizing, then + 43");
+        assertEq(PriceGrid.tickAtOrBelow(type(uint256).max, type(int256).max), MAX, "normalized down: ++exp10");
+        assertEq(PriceGrid.tickAtOrBelow(1, type(int256).min), MIN, "normalized up: --exp10");
+        assertEq(PriceGrid.tickAtOrBelow(type(uint256).max, type(int256).min), MIN);
         vm.expectRevert(bytes("PriceGrid: zero"));
         this.tickAtOrBelowExt(0, 0);
+    }
+
+    /// Any positive mantissa at any exponent, int256's ends included, gives a tick of the grid, never a revert:
+    /// MAX_TICK from 10^36 up, MIN_TICK from 10^-116 down (between them `testFuzz_inverse_of_any_price` checks the tick
+    /// exactly).
+    function testFuzz_inverse_at_any_exponent(uint256 mantissa, int256 exp10) public pure {
+        mantissa = bound(mantissa, 1, type(uint256).max);
+        uint256 t = PriceGrid.tickAtOrBelow(mantissa, exp10);
+        assertGe(t, MIN);
+        assertLe(t, MAX);
+        if (exp10 >= 36) assertEq(t, MAX, "from 10^36 up: MAX_TICK");
+        if (exp10 <= -116) assertEq(t, MIN, "from 10^-116 down: MIN_TICK");
     }
 
     function tickAtOrBelowExt(uint256 mantissa, int256 exp10) external pure returns (uint256) {

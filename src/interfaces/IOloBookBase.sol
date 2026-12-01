@@ -103,6 +103,11 @@ interface IOloBookBase {
     /// @notice Thrown when a fill-or-kill take leaves more of its amount than its maxLeft
     error FokNotFilled();
 
+    /// @notice Thrown when a flash's token would leave the OLO EVM contract while the flash's callback runs (a
+    /// withdrawal, a payout to a wallet, a release, a fee collection: any transfer of it out), or a flash is asked
+    /// for inside another flash's callback
+    error FlashLocked();
+
     /// @notice Thrown when a sell's fee is not less than its quote, floor(Q) <= ceil(Q x f): the taker would give base
     /// and receive nothing. At 50 ppm a sell worth under 2 quote wei meets it (a list builder leaves out a dust bid
     /// that would be a sell's only fill); at 50% one of Q = 2.5 does (3 receives 1), at 99% one of 198.99 (199

@@ -664,13 +664,15 @@ contract OloPreciseTest is OloBase {
         assertFalse(PoolWord.wrap(book.orderWord(mc, 2)).isLive());
     }
 
-    /// A modify that keeps an order's tick and open amount is a rest like any other, checked against minQuote, which a
-    /// take may have left the order below. On BTC/USDC at $100,000 (minQuote 1 USDC, 1,000
-    /// sat): an ask of 1,500 sat, 700 taken, keeps 800 open (0.8 USDC). Kept, its modify reverts SizeOutOfRange, and a
-    /// claim pays the fills, the order resting on. In a batch slot the same sub-order named unchanged reverts the whole
-    /// modify, its siblings' reprices with it; left out of the mask, the siblings reprice, and a batch claim pays its
-    /// fills. Docs only ("Known issues").
-    function test_a_kept_modify_below_min_quote_reverts_and_claim_pays() public {
+    /// A take can leave an order worth less than minQuote (checked when an order rests, not when it fills), and a
+    /// modify that keeps such an order's tick and open amount pays its fills and leaves it resting, as a claim does
+    /// (it was checked as a new order and reverted SizeOutOfRange; again 2026-11-21). On
+    /// BTC/USDC at $100,000 (minQuote 1 USDC, 1,000 sat): an ask of 1,500 sat, 700 taken, keeps 800 open (0.8 USDC);
+    /// its kept modify pays the 700 and their fee's maker part, and the 800 rest. Kept again with no fills it is
+    /// NoChange; a new order below minQuote is still refused, and so is a kept order of no unit (filled whole: a claim
+    /// pays it). A batch slot's kept sub-order alike: the requote that names it unchanged beside three repriced
+    /// siblings goes through and pays its fills ("A kept order is not held to minQuote (2026-11-29)").
+    function test_a_kept_modify_below_min_quote_pays_its_fills() public {
         address a = _trader();
         uint256 fills = 700_000; // 700 sat at 1,000 quote wei
         uint256 makerFee = 140; // their fee, 200 ppm, at a maker share of 10,000
@@ -680,14 +682,41 @@ contract OloPreciseTest is OloBase {
         book.take(
             OloOps.key(cb), OloOps.poolList(OloOps.poolEntry(1, BTC_100K)), OloOps.tagW(cb, OloOps.takeW(true, 700, 0))
         );
+        // kept at 800 sat, worth 0.8 USDC: the fills paid, the order resting on
+        uint256 q0 = _b(a, usdc);
+        uint256 b0 = _b(a, btc);
         vm.prank(a);
-        vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
-        book.modify(OloOps.key(cb), OloOps.tagW(cb, OloOps.modifyW(1, BTC_100K, 800, 0)));
-        vm.prank(a);
-        assertEq(book.claim(OloOps.key(cb), OloOps.tagW(cb, OloOps.posW(1, 0))), fills, "claim pays the fills");
+        assertEq(book.modify(OloOps.key(cb), OloOps.tagW(cb, OloOps.modifyW(1, BTC_100K, 800, 0))), 800);
+        assertEq(_b(a, usdc) - q0, fills + makerFee, "the kept modify pays what a claim pays");
+        assertEq(_b(a, btc), b0, "no escrow moves");
         (, uint256 open, uint256 filled,,) = book.orderOf(cb, 1);
         assertEq(open, 800, "the order rests on");
         assertEq(filled, 0);
+        // kept again with no fills: NoChange, whatever it is worth
+        vm.prank(a);
+        vm.expectRevert(IOloBookBase.NoChange.selector);
+        book.modify(OloOps.key(cb), OloOps.tagW(cb, OloOps.modifyW(1, BTC_100K, 800, 0)));
+        // a new order below minQuote is refused: another amount, or the same one at another tick
+        vm.prank(a);
+        vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
+        book.modify(OloOps.key(cb), OloOps.tagW(cb, OloOps.modifyW(1, BTC_100K, 900, 0)));
+        vm.prank(a);
+        vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
+        book.modify(OloOps.key(cb), OloOps.tagW(cb, OloOps.modifyW(1, BTC_100010, 800, 0)));
+        // one filled whole has no unit to keep: SizeOutOfRange, and a claim pays it
+        vm.prank(a);
+        book.place(OloOps.key(cb), OloOps.placeW(false, BTC_100K, 1_000, 2, 0));
+        vm.prank(taker);
+        book.take(
+            OloOps.key(cb),
+            OloOps.poolList(OloOps.poolEntry(2, BTC_100K)),
+            OloOps.tagW(cb, OloOps.takeW(true, 1_000, 0))
+        );
+        vm.prank(a);
+        vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
+        book.modify(OloOps.key(cb), OloOps.tagW(cb, OloOps.modifyW(2, BTC_100K, 0, 0)));
+        vm.prank(a);
+        assertEq(book.claim(OloOps.key(cb), OloOps.tagW(cb, OloOps.posW(2, 0))), 1_000_000, "the claim pays it");
         // a batch slot: sub-order 0 the same ask, 1-3 asks of 2,000 sat above it; 700 of sub-order 0 taken
         uint256[4] memory orders = [
             OloOps.sub(BTC_100K, 1_500),
@@ -703,28 +732,91 @@ contract OloPreciseTest is OloBase {
             OloOps.batchList(OloOps.slotGroup(a, 0, 0x1, [BTC_100K, 0, 0, 0])),
             OloOps.tagW(cb, OloOps.takeW(true, 700, 0))
         );
-        // a requote naming all four, sub-order 0 as it is (800 sat): refused whole
+        // a requote naming all four, sub-order 0 as it is (800 sat, worth 0.8 USDC): its fills paid and it rests on,
+        // the other three repriced, no base escrow moved (each settled and rested again at its own amount)
         uint256[4] memory requote = [
             OloOps.sub(BTC_100K, 800),
             OloOps.sub(BTC_100010 + 30, 2_000),
             OloOps.sub(BTC_100010 + 40, 2_000),
             OloOps.sub(BTC_100010 + 50, 2_000)
         ];
+        // a new order below minQuote in its place is refused, whatever else it keeps: another amount at the tick, the
+        // amount at another tick, or the tick and amount on the other side (a bid of 800 sat, 0.8 USDC)
+        uint256[4] memory changed = [OloOps.sub(BTC_100K, 900), requote[1], requote[2], requote[3]];
         vm.prank(a);
         vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
-        _mb(cb, OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0xf, requote));
-        // naming 1-3 only: they reprice, sub-order 0 untouched; a batch claim pays its fills
+        _mb(cb, OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0xf, changed));
+        changed[0] = OloOps.sub(BTC_100010, 800);
         vm.prank(a);
-        _mb(cb, OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0xe, requote));
+        vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
+        _mb(cb, OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0xf, changed));
+        vm.prank(a);
+        vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
+        _mb(cb, OloOps.withSides(OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0x1, requote), 0x1));
+        q0 = _b(a, usdc);
+        b0 = _b(a, btc);
+        vm.prank(a);
+        _mb(cb, OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0xf, requote));
+        assertEq(_b(a, usdc) - q0, fills + makerFee, "the batch modify pays sub-order 0's fills");
+        assertEq(_b(a, btc), b0, "no base moves");
         (uint256 word, uint256 set) = book.batchOf(cb, a, 0);
-        assertEq(BatchView.openOf(word, 0), 800);
-        assertEq(BatchView.filledOf(word, set, 0), 700);
-        uint256 q0 = _b(a, usdc);
+        assertEq(BatchView.openOf(word, 0), 800, "sub-order 0 rests on");
+        assertEq(BatchView.filledOf(word, set, 0), 0);
+        assertEq(BatchView.tickOf(word, 1), BTC_100010 + 30, "sub-order 1 repriced");
+        assertEq(BatchView.tickOf(word, 3), BTC_100010 + 50, "sub-order 3 repriced");
+        // the same requote again: nothing to pay or move, NoChange
+        vm.prank(a);
+        vm.expectRevert(IOloBookBase.NoChange.selector);
+        _mb(cb, OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0xf, requote));
+        // sub-order 0 filled whole: no unit to keep (SizeOutOfRange); a batch claim pays it and empties it
+        vm.prank(taker);
+        book.take(
+            OloOps.key(cb),
+            OloOps.batchList(OloOps.slotGroup(a, 0, 0x1, [BTC_100K, 0, 0, 0])),
+            OloOps.tagW(cb, OloOps.takeW(true, 800, 0))
+        );
+        requote[0] = OloOps.sub(BTC_100K, 0);
+        vm.prank(a);
+        vm.expectRevert(IOloBookBase.SizeOutOfRange.selector);
+        _mb(cb, OloOps.batchW(OloOps.MODIFY, false, 0, 0, 0x1, requote));
+        q0 = _b(a, usdc);
         vm.prank(a);
         _mb(cb, OloOps.maskW(OloOps.CLAIM, 0, 0, 0));
-        assertEq(_b(a, usdc) - q0, fills + makerFee, "the batch claim pays sub-order 0's fills");
-        (word, set) = book.batchOf(cb, a, 0);
-        assertEq(BatchView.openOf(word, 0), 800, "sub-order 0 rests on");
+        assertEq(_b(a, usdc) - q0, 800_000 + 160, "the batch claim pays the 800 sat and their fee's maker part");
+        (word,) = book.batchOf(cb, a, 0);
+        assertEq(BatchView.openOf(word, 0), 0);
+        assertEq(BatchView.tickOf(word, 0), 0, "emptied");
+    }
+
+    /// The report's case, on BTC/USDC: a maker's ask of 1,500 sat at $100,000 and bid
+    /// of 2,000 sat at $99,990; a take leaves 800 sat of the ask, worth 0.8 USDC, under minQuote. The maker's requote,
+    /// one multicall, moves the bid down to $99,000 and keeps the ask at its tick and open amount to collect its fills:
+    /// it goes through, the bid at its new tick and the ask's 700 sat paid. It reverted SizeOutOfRange before, the bid
+    /// left at $99,990 for a seller to fill there.
+    function test_a_kept_requote_in_a_multicall_moves_the_others() public {
+        address a = _trader();
+        uint256 bidTick = PriceGrid.tickAt(990_000, -3); // $99,000
+        vm.startPrank(a);
+        book.place(OloOps.key(cb), OloOps.placeW(false, BTC_100K, 1_500, 1, 0));
+        book.place(OloOps.key(cb), OloOps.placeW(true, BTC_99990, 2_000, 2, 0));
+        vm.stopPrank();
+        vm.prank(taker);
+        book.take(
+            OloOps.key(cb), OloOps.poolList(OloOps.poolEntry(1, BTC_100K)), OloOps.tagW(cb, OloOps.takeW(true, 700, 0))
+        );
+        uint256 q0 = _b(a, usdc);
+        bytes memory ops = bytes.concat(OloOps.modify(0, 2, bidTick, 2_000), OloOps.modify(0, 1, BTC_100K, 800));
+        vm.prank(a);
+        book.multicall(0, bytes.concat(OloOps.header(cb), ops));
+        (uint256 tick, uint256 open,,,) = book.orderOf(cb, 2);
+        assertEq(tick, bidTick, "the bid moved");
+        assertEq(open, 2_000);
+        (tick, open,,,) = book.orderOf(cb, 1);
+        assertEq(tick, BTC_100K, "the ask kept");
+        assertEq(open, 800);
+        // the ask's 700 sat (700,000 and the fee's maker part, 140) and the bid's refund at $99,990 less its escrow at
+        // $99,000, both of 2,000 sat (1,999,800 - 1,980,000)
+        assertEq(_b(a, usdc) - q0, 700_000 + 140 + 19_800);
     }
 
     /// minQuote: every resting order is worth at least minQuote at its tick: a place, a modify, a takeThenRest's rest

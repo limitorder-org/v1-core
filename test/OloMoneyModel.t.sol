@@ -605,15 +605,20 @@ contract OloMoneyModelTest is OloBase {
         if (!_makerTick(newTick)) return IOloBookBase.TickOutOfRange.selector;
         (uint256 q, uint256 units) = _units(newAmount);
         uint256 stored = units * 10 ** q;
-        if (!_worth(s.vm[v], newTick, stored)) return IOloBookBase.SizeOutOfRange.selector;
         uint256 tick = w & TICK_M;
         uint256 unit = 10 ** ((w >> 26) & 0x7f);
         uint256 open = ((w >> 33) & U30) * unit;
         uint256 filled = ((w >> 63) & U30) * unit;
         // kept, the same tick and open amount: NoChange with no fills to pay, else the modify pays them and the order
-        // rests on, its escrow untouched (a claim's)
+        // rests on, its escrow untouched (a claim's), worth less than minQuote or not (no unit is refused); any other
+        // new order rests at least a unit, worth at least minQuote
         bool kept = newTick == tick && stored == open;
-        if (kept && filled == 0) return IOloBookBase.NoChange.selector;
+        if (kept) {
+            if (stored == 0) return IOloBookBase.SizeOutOfRange.selector;
+            if (filled == 0) return IOloBookBase.NoChange.selector;
+        } else if (!_worth(s.vm[v], newTick, stored)) {
+            return IOloBookBase.SizeOutOfRange.selector;
+        }
         bool bid = (w >> 93) & 1 == 1;
         s.word[v][pos] = _fresh(newTick, q, units, bid, who[a]);
         uint256 fee;

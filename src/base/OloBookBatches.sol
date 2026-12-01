@@ -83,12 +83,13 @@ abstract contract OloBookBatches is OloBookOrders {
         uint256 baseIn; // proceeds and refunds in base
         uint256 quoteOut; // escrow in quote, each rounded up
         uint256 baseOut; // escrow in base
-        uint256 fee; // the settled fills' fee, floored per sub-order
+        uint256 fee; // the settled fills' fee, floored per sub-order, split once (`_batchFlows`)
         uint256 bad; // what was wrong with an order rested: BAD_SAME, BAD_TICK, BAD_SIZE
     }
 
     // What the walk finds wrong with an order it rests: the same tick, open amount and side with no fills to pay (a
-    // modify's NoChange), a tick off the grid or the market's spacing, a size of no unit or worth less than minQuote.
+    // modify's NoChange), a tick off the grid or the market's spacing, a size of no unit or worth less than minQuote
+    // (a modify's kept sub-order: of no unit only).
     uint256 internal constant BAD_SAME = 1;
 
     uint256 internal constant BAD_TICK = 2;
@@ -131,9 +132,11 @@ abstract contract OloBookBatches is OloBookOrders {
     /// and an empty index's zero order is NoChange whatever its side.
     /// cancel: each live sub-order the mask names is settled and emptied. claim: every sub-order's fills are paid, and
     /// one with no open units left is emptied. A settle pays the fills' proceeds and the maker's part of their fee, at
-    /// the share of `c`, the slot's version (the rest to the pot). A replace and a modify rest orders again in `c`, so
+    /// the share of `c`, the slot's version (the rest to the pot), split once over the operation's sub-orders' fees,
+    /// each floored (`_batchFlows`). A replace and a modify rest orders again in `c`, so
     /// `c` must be the market's current version (`_checkCurrent`). Each order
-    /// rests as its own units and q (OloMath.toUnits), at least one unit and worth at least the market's minQuote. Here
+    /// rests as its own units and q (OloMath.toUnits), at least one unit and worth at least the market's minQuote (a
+    /// modify's kept sub-order at least one unit: it rests on as a claim leaves it, at what a take left it). Here
     /// the operation's checks and its sub-orders as masks; `_slotWalk` does the per-sub-order work. The settlement word
     /// is read unless the slot holds no live sub-order to settle and the operation rewrites every base (a post, a
     /// replace of an empty slot), and written only when it changes.
@@ -253,8 +256,9 @@ abstract contract OloBookBatches is OloBookOrders {
     /// the order's units, and a sub-order emptied (settled, or claimed with nothing open) keeps its base, which counts
     /// for nothing until the index rests again, and loses its side; a rested order's side is set after the passes
     /// (`masks.newSides`). A rested order is checked as a maker's (its tick on the grid and the spacing,
-    /// at least one unit, worth at least minQuote), and a modify's against the sub-order's tick, open amount, side and
-    /// fills as the operation found them; what fails is noted in `sums.bad` for the caller to revert with.
+    /// at least one unit, worth at least minQuote, but for a modify's kept sub-order, which a take can have left worth
+    /// less), and a modify's against the sub-order's tick, open amount, side and fills as the operation found them;
+    /// what fails is noted in `sums.bad` for the caller to revert with.
     /// Nothing here overflows: units below 2^30, q at most 25 (amounts below 2^112), PriceGrid's bounds.
     function _slotWalk(
         SlotSums memory sums,
@@ -323,6 +327,7 @@ abstract contract OloBookBatches is OloBookOrders {
                 // paid as a claim pays them. An empty index's zero order is wrong whatever its side. A live
                 // sub-order turned to the other side is a changed order: settled on its old side above, escrowed on its
                 // new one below. Wrong too: a tick off the grid or the spacing; no unit, or worth less than minQuote
+                // (but for a kept sub-order, which rests on at what a take left it)
                 if (masks.same) {
                     uint256 old = BatchLib.subAt(word, i);
                     if (
@@ -344,8 +349,21 @@ abstract contract OloBookBatches is OloBookOrders {
                         }
                     }
                 }
-                if (!c.makerTick(tick)) sums.bad |= BAD_TICK;
-                else if (!_worthMin(c, tick, stored)) sums.bad |= BAD_SIZE;
+                if (!c.makerTick(tick)) {
+                    sums.bad |= BAD_TICK;
+                } else if (!_worthMin(c, tick, stored)) {
+                    // below minQuote: refused unless it is the sub-order kept as it is (the same tick, open amount and
+                    // side, a base above its open units: fills to pay), which rests on as a claim leaves it
+                    // (a take can leave it worth less than minQuote). The test above, written again on
+                    // this rare path, so that no order the walk rests carries a flag for it
+                    uint256 was = BatchLib.subAt(word, i);
+                    if (
+                        stored == 0 || !masks.same || was == 0 || tick != (was & TICK_FIELD)
+                            || stored != (was >> SUB_OPEN) * OloMath.pow10((was >> SUB_Q) & SUB_Q_MASK)
+                            || ((word >> (BATCH_SIDES + i)) ^ (masks.newSides >> i)) & 1 != 0
+                            || BatchLib.baseAt(nextSet, i) == was >> SUB_OPEN
+                    ) sums.bad |= BAD_SIZE;
+                }
                 if ((masks.newSides >> i) & 1 == 0) sums.baseOut += stored; // s_i 0: an ask
                 else sums.quoteOut += PriceGrid.quoteUp(stored, tick);
                 // (an order of tick 0 and no amount would leave the index empty with its base rewritten; it never
@@ -364,7 +382,10 @@ abstract contract OloBookBatches is OloBookOrders {
     }
 
     /// @notice The sums' net flows to the caller's quote and base accounts of the market: the fee's maker part with
-    /// the quote, the rest of it to the pot.
+    /// the quote, the rest of it to the pot. The sub-orders' fees are split once, summed: floor(sum x share) can pass
+    /// their maker parts floored one by one, by at most a wei a sub-order past the first (at
+    /// most 3 wei an operation, from the pot to the maker), where a split per sub-order cost up to 149 gas an operation
+    /// and 46 bytes.
     function _batchFlows(MarketWord c, SlotSums memory sums) internal returns (int256 quoteFlow, int256 baseFlow) {
         uint256 quoteIn = sums.quoteIn;
         unchecked {

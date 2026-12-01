@@ -47,6 +47,16 @@ contract FlashBorrower is IOloFlashCallback {
         book.flash(token, amount, abi.encode(steps));
     }
 
+    /// Two flashes of `token` and, between them, `data` on the OLO EVM contract, all in this one call (one
+    /// transaction's transient storage): what a flash leaves marked after it returns would show here.
+    function runAround(address token, uint256 amount, bytes calldata data) external {
+        Step[] memory none = new Step[](0);
+        book.flash(token, amount, abi.encode(none));
+        (bool ok, bytes memory ret) = address(book).call(data);
+        if (!ok) _bubble(ret);
+        book.flash(token, amount, abi.encode(none));
+    }
+
     function exec(bytes calldata data) external returns (bytes memory) {
         (bool ok, bytes memory ret) = address(book).call(data);
         if (!ok) _bubble(ret);
@@ -94,6 +104,64 @@ contract ExtFlashCaller is IOloFlashCallback {
 
     function oloFlashCallback(address, uint256, bytes calldata) external {
         seen = msg.sender;
+    }
+}
+
+/// A vault share with Solmate's ERC-4626 accounting, cut to what the report's case needs: shares are minted at
+/// assets x supply / totalAssets, 1:1 into an empty vault (no virtual shares), and redeemed at shares x totalAssets /
+/// supply; `addYield` raises totalAssets. An ERC-20 the OLO EVM contract can hold.
+contract MiniVault {
+    MockERC20 public immutable asset;
+    uint256 public totalSupply;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    constructor(MockERC20 asset_) {
+        asset = asset_;
+    }
+
+    function totalAssets() public view returns (uint256) {
+        return asset.balanceOf(address(this));
+    }
+
+    function assetsOf(uint256 shares) external view returns (uint256) {
+        return shares * totalAssets() / totalSupply;
+    }
+
+    function deposit(uint256 assets) external returns (uint256 shares) {
+        shares = totalSupply == 0 ? assets : assets * totalSupply / totalAssets();
+        asset.transferFrom(msg.sender, address(this), assets);
+        totalSupply += shares;
+        balanceOf[msg.sender] += shares;
+    }
+
+    function redeem(uint256 shares) external returns (uint256 assets) {
+        assets = shares * totalAssets() / totalSupply;
+        balanceOf[msg.sender] -= shares;
+        totalSupply -= shares;
+        asset.transfer(msg.sender, assets);
+    }
+
+    function addYield(uint256 assets) external {
+        asset.transferFrom(msg.sender, address(this), assets);
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
     }
 }
 
@@ -150,6 +218,10 @@ contract OloFlashTest is OloBase {
 
     function _wd(MockERC20 t, uint256 amount) internal view returns (bytes memory) {
         return abi.encodeCall(book.withdraw, (address(t), amount));
+    }
+
+    function _wdOf(address t, uint256 amount) internal view returns (bytes memory) {
+        return abi.encodeCall(book.withdraw, (t, amount));
     }
 
     function _dep(MockERC20 t, uint256 amount) internal view returns (bytes memory) {
@@ -215,19 +287,20 @@ contract OloFlashTest is OloBase {
         assertEq(flashes, 1);
     }
 
-    /// Not repaid: the credit withdrawn, spent on a buy never sold back, or withdrawn to another wallet. Each reverts
-    /// whole: no order, account or token moves.
+    /// Not repaid: the credit spent on a buy never sold back (InsufficientBalance at the debit); withdrawn, to the
+    /// caller's wallet or another, it is refused before it leaves (FlashLocked: the flashed token stays in). Each
+    /// reverts whole: no order, account or token moves.
     function test_flash_not_repaid_reverts() public {
         address a = _plain(T, false, LOT);
         FlashBorrower f = _fb();
         uint256 heldQ = quote.balanceOf(address(book));
         uint256 heldB = base.balanceOf(address(book));
         uint256 word = book.orderWord(c, posOf[a]);
-        vm.expectRevert(IOloBookBase.InsufficientBalance.selector);
+        vm.expectRevert(IOloBookBase.FlashLocked.selector);
         f.run(address(quote), LOT, _steps(_wd(quote, LOT)));
         vm.expectRevert(IOloBookBase.InsufficientBalance.selector);
         f.run(address(quote), BUY_COST, _steps(_take(a, true, LOT)));
-        vm.expectRevert(IOloBookBase.InsufficientBalance.selector);
+        vm.expectRevert(IOloBookBase.FlashLocked.selector);
         f.run(address(quote), LOT, _steps(abi.encodeCall(book.withdrawTo, (address(quote), LOT, address(0xCAFE)))));
         assertEq(quote.balanceOf(address(book)), heldQ);
         assertEq(base.balanceOf(address(book)), heldB);
@@ -239,22 +312,121 @@ contract OloFlashTest is OloBase {
         assertEq(f.callbacks(), 0);
     }
 
-    /// A flash as a token loan: the credit withdrawn to the wallet and deposited back.
-    function test_flash_lends_tokens_withdraw_then_deposit() public {
+    /// The flashed token does not leave the OLO EVM contract while the callback runs:
+    /// on a flash of base, every way base goes out is FlashLocked (a withdrawal, a withdrawal to another wallet, a
+    /// multicall WITHDRAW, a buy paid out to the wallet, a takeAndPay's recipient, an order's and a batch slot's refund
+    /// to the wallet, a release), while quote, the market's other token, goes out as it would; outside a flash the same
+    /// calls go through.
+    function test_flash_token_stays_in_while_the_callback_runs() public {
+        address ask = _plain(T + 10, false, 4 * LOT);
         FlashBorrower f = _fb();
-        uint256 held = quote.balanceOf(address(book));
-        f.run(address(quote), LOT, _steps(_wd(quote, LOT), _dep(quote, LOT)));
-        assertEq(_bal(address(f), quote), 0);
-        assertEq(quote.balanceOf(address(f)), 0);
-        assertEq(quote.balanceOf(address(book)), held);
+        _fund(f, quote, 20 * LOT);
+        quote.mint(address(f), 20 * LOT); // the wallet a WALLET buy pulls from
+        MarketWord k = OloOps.key(c);
+        uint32 p = _pos();
+        bytes memory placeAsk = abi.encodeCall(book.place, (k, OloOps.placeW(false, T + 20, LOT, p, 0)));
+        bytes memory buyAsk = abi.encodeCall(
+            book.take, (k, OloOps.poolList(_poolEntry(ask)), OloOps.tagW(c, OloOps.takeW(true, LOT, OloOps.WALLET)))
+        );
+        bytes[8] memory ways = [
+            _wd(base, LOT),
+            abi.encodeCall(book.withdrawTo, (address(base), LOT, address(0xCAFE))),
+            abi.encodeCall(book.multicall, (0, bytes.concat(OloOps.header(c), OloOps.withdraw(baseId, uint128(LOT))))),
+            buyAsk,
+            abi.encodeCall(
+                book.takeAndPay,
+                (k, OloOps.poolList(_poolEntry(ask)), OloOps.tagW(c, OloOps.takeW(true, LOT, 0)), address(0xCAFE))
+            ),
+            abi.encodeCall(book.cancel, (k, OloOps.tagW(c, OloOps.posW(p, 0x02)))), // settle flags' WALLET
+            OloOps.batchCalldata(book.manageBatchSubs.selector, c, OloOps.maskW(OloOps.CANCEL, 0, 0x02, 0x1)),
+            abi.encodeWithSelector(
+                bytes4(0xffff91db), k, OloOps.tagW(c, OloOps.posW(p, 0)) | (1 << 40), address(0xCAFE)
+            ) // settlePositionToAddress: a cancel released to a wallet
+        ];
+        bytes memory postAsk =
+            OloOps.batchCalldata(book.manageBatchSubs.selector, c, OloOps.postW(false, 0, T + 30, LOT, 1));
+        for (uint256 i; i < ways.length; ++i) {
+            vm.expectRevert(IOloBookBase.FlashLocked.selector);
+            if (i < 5) {
+                f.run(address(base), LOT, _steps(ways[i]));
+            } else {
+                // an order of the borrower's own first, escrowed from the credit, for the refunds and the release
+                f.run(address(base), LOT, _steps(i == 6 ? postAsk : placeAsk, ways[i]));
+            }
+        }
+        assertEq(base.balanceOf(address(0xCAFE)), 0);
+        assertEq(base.balanceOf(address(f)), 0);
+        assertEq(f.callbacks(), 0, "each flash reverted whole");
+        // the other token goes out inside the flash: quote withdrawn and deposited back, the base credit untouched
+        f.run(address(base), LOT, _steps(_wd(quote, LOT), _dep(quote, LOT)));
+        assertEq(f.callbacks(), 1);
+        // and outside a flash, base goes out as before
+        _fund(f, base, LOT);
+        f.exec(_wd(base, LOT));
+        assertEq(base.balanceOf(address(f)), LOT);
     }
 
-    /// A token transferred to the OLO EVM contract directly repays nothing: with nothing of its own the borrower cannot
-    /// repay; with as much of its own, the flash is repaid from it and the transferred tokens are counted nowhere.
+    /// The report's case, on a vault share with Solmate's accounting (no virtual
+    /// shares, 1:1 into an empty vault) listed against the fixture's quote: Alice holds 100 shares in her account and
+    /// Bob rests an ask of 50, the whole supply, each worth 2 assets after the vault's yield. A borrower with nothing
+    /// flashes the 150 shares to withdraw them, redeem them, re-mint 150 at 1:1 and repay with those, keeping 150
+    /// assets. The withdrawal is FlashLocked now: nothing moves, and every share keeps its worth.
+    function test_flash_cannot_take_a_vault_share_out_to_reset_the_vault() public {
+        MiniVault vault = new MiniVault(quote);
+        uint32 mv = book.listMarketQuote(address(vault), address(quote), 50, 6, 1, 0);
+        MarketWord cv = book.configOf(mv);
+        address alice = address(0xA11CE);
+        address bob = address(0xB0B);
+        uint256 e = 1e18;
+        for (uint256 i; i < 2; ++i) {
+            address who = i == 0 ? alice : bob;
+            uint256 assets = i == 0 ? 100 * e : 50 * e;
+            quote.mint(who, assets);
+            vm.startPrank(who);
+            quote.approve(address(vault), assets);
+            vault.deposit(assets);
+            vault.approve(address(book), type(uint256).max);
+            book.deposit(address(vault), assets);
+            vm.stopPrank();
+        }
+        vm.prank(bob);
+        book.place(OloOps.key(cv), OloOps.placeW(false, T, 50 * e, _pos(), 0));
+        quote.mint(address(this), 150 * e);
+        quote.approve(address(vault), 150 * e);
+        vault.addYield(150 * e); // 300 assets for 150 shares: 2 each
+        assertEq(vault.assetsOf(1e18), 2e18);
+        FlashBorrower f = _fb();
+        FlashBorrower.Step[] memory s = new FlashBorrower.Step[](1);
+        s[0] = FlashBorrower.Step(address(0), false, _wdOf(address(vault), 150 * e));
+        vm.expectRevert(IOloBookBase.FlashLocked.selector);
+        f.run(address(vault), 150 * e, s);
+        assertEq(vault.balanceOf(address(book)), 150 * e, "every share still in the OLO EVM contract");
+        assertEq(vault.totalSupply(), 150 * e);
+        assertEq(vault.assetsOf(100 * e), 200 * e, "Alice's 100 shares still worth 200");
+        assertEq(vault.assetsOf(50 * e), 100 * e, "Bob's 50 still worth 100");
+        assertEq(quote.balanceOf(address(f)), 0);
+    }
+
+    /// A flash clears its mark when it returns: in the same transaction its token goes out again (a withdrawal) and
+    /// another flash runs.
+    function test_flash_clears_its_mark_when_it_returns() public {
+        FlashBorrower f = _fb();
+        _fund(f, base, LOT);
+        f.runAround(address(base), LOT, _wd(base, LOT));
+        assertEq(base.balanceOf(address(f)), LOT, "withdrawn between the two flashes");
+        assertEq(f.callbacks(), 2);
+    }
+
+    /// A token transferred to the OLO EVM contract directly repays nothing: the credit escrowed in a bid and LOT of the
+    /// borrower's wallet sent to the contract, with nothing of its own in the account the borrower cannot repay; with
+    /// as much of its own, the flash is repaid from it and the transferred tokens are counted nowhere.
     function test_flash_direct_transfer_repays_nothing() public {
         FlashBorrower f = _fb();
+        quote.mint(address(f), LOT);
         FlashBorrower.Step[] memory s = new FlashBorrower.Step[](2);
-        s[0] = FlashBorrower.Step(address(0), false, _wd(quote, LOT));
+        s[0] = FlashBorrower.Step(
+            address(0), false, abi.encodeCall(book.place, (OloOps.key(c), OloOps.placeW(true, T, LOT, _pos(), 0)))
+        );
         s[1] = FlashBorrower.Step(address(quote), false, abi.encodeCall(quote.transfer, (address(book), LOT)));
         vm.expectRevert(IOloBookBase.InsufficientBalance.selector);
         f.run(address(quote), LOT, s);
@@ -263,7 +435,7 @@ contract OloFlashTest is OloBase {
         f.run(address(quote), LOT, s);
         assertEq(_bal(address(f), quote), 0, "repaid from its own balance");
         assertEq(quote.balanceOf(address(f)), 0, "and the transferred LOT is gone");
-        assertEq(quote.balanceOf(address(book)), held, "held by the contract, owed to nobody");
+        assertEq(quote.balanceOf(address(book)), held + LOT, "held by the contract, owed to nobody (the bid owns LOT)");
     }
 
     // ---------------------------------------------------------- a crossed book
@@ -307,56 +479,28 @@ contract OloFlashTest is OloBase {
 
     // ------------------------------------------------------------------ nesting
 
-    /// A flash of base inside a flash of quote: each repaid. One not repaid reverts the whole call, the outer
-    /// callback's work with it.
-    function test_flash_nested() public {
+    /// A flash does not nest: one inside a flash's callback, of the other token or the same, is FlashLocked (with one
+    /// flash's token marked, another's inside it would let the first out), and the outer flash reverts whole.
+    function test_flash_does_not_nest() public {
         FlashBorrower f = _fb();
         _fund(f, quote, 7);
-        _fund(f, base, 3);
-        f.run(address(quote), LOT, _steps(_flashCall(base, 2 * LOT, _none())));
-        assertEq(f.callbacks(), 2);
-        assertEq(f.seenToken(), address(base), "the inner callback recorded last");
-        assertEq(f.seenBalance(), 3 + 2 * LOT);
-        assertEq(_bal(address(f), quote), 7);
-        assertEq(_bal(address(f), base), 3);
         quote.mint(address(f), 11);
-        vm.expectRevert(IOloBookBase.InsufficientBalance.selector);
-        f.run(address(quote), LOT, _steps(_dep(quote, 11), _flashCall(base, 2 * LOT, _steps(_wd(base, 2 * LOT)))));
+        vm.expectRevert(IOloBookBase.FlashLocked.selector);
+        f.run(address(quote), LOT, _steps(_dep(quote, 11), _flashCall(base, 2 * LOT, _none())));
+        vm.expectRevert(IOloBookBase.FlashLocked.selector);
+        f.run(address(quote), LOT, _steps(_flashCall(quote, 3 * LOT, _none())));
         assertEq(_bal(address(f), quote), 7, "the outer deposit undone");
         assertEq(quote.balanceOf(address(f)), 11);
-        assertEq(f.callbacks(), 2);
+        assertEq(f.callbacks(), 0);
     }
 
-    function test_flash_nested_same_token() public {
-        FlashBorrower f = _fb();
-        _fund(f, quote, 7);
-        f.run(address(quote), LOT, _steps(_flashCall(quote, 3 * LOT, _none())));
-        assertEq(f.seenBalance(), 7 + LOT + 3 * LOT, "both credits inside the inner callback");
-        assertEq(_bal(address(f), quote), 7);
-    }
-
-    /// An inner credit cannot hide what the outer one owes: each level is debited as it returns. Withdrawn outside the
-    /// inner flash, the outer debit fails; withdrawn inside it, the inner debit fails first when the account cannot
-    /// cover it, and the outer one when the inner repaid with the outer's credit.
-    function test_flash_inner_credit_cannot_cover_outer_debt() public {
-        FlashBorrower f = _fb();
-        vm.expectRevert(IOloBookBase.InsufficientBalance.selector);
-        f.run(address(quote), LOT, _steps(_wd(quote, LOT), _flashCall(quote, LOT, _none())));
-        vm.expectRevert(IOloBookBase.InsufficientBalance.selector);
-        f.run(address(quote), LOT, _steps(_flashCall(quote, LOT, _steps(_wd(quote, LOT)))));
-        vm.expectRevert(IOloBookBase.InsufficientBalance.selector);
-        f.run(address(quote), LOT, _steps(_flashCall(quote, LOT, _steps(_wd(quote, 2 * LOT)))));
-        assertEq(quote.balanceOf(address(f)), 0);
-        assertEq(_bal(address(f), quote), 0);
-    }
-
-    /// An inner flash that fails, caught by the callback, leaves nothing: its credit, its callback's work and its log
-    /// are reverted with it, and the outer flash goes on and is repaid.
+    /// An inner flash, refused (FlashLocked) and caught by the callback, leaves nothing: no credit, no callback, no
+    /// log, and the outer flash goes on and is repaid.
     function test_flash_caught_inner_failure_leaves_nothing() public {
         FlashBorrower f = _fb();
         uint256 held = quote.balanceOf(address(book));
         FlashBorrower.Step[] memory s = new FlashBorrower.Step[](1);
-        // inside: both credits withdrawn, so the inner debit finds nothing
+        // inside: a flash, refused
         s[0] = FlashBorrower.Step(address(0), true, _flashCall(quote, LOT, _steps(_wd(quote, 2 * LOT))));
         vm.recordLogs();
         f.run(address(quote), LOT, s);
@@ -367,16 +511,17 @@ contract OloFlashTest is OloBase {
         }
         assertEq(flashes, 1, "the outer flash's log alone");
         assertEq(f.caught(), 1);
-        assertEq(f.callbacks(), 1, "the inner callback's count reverted with it");
+        assertEq(f.callbacks(), 1, "no inner callback");
         assertEq(_bal(address(f), quote), 0);
-        assertEq(quote.balanceOf(address(f)), 0, "the inner withdrawal reverted");
+        assertEq(quote.balanceOf(address(f)), 0, "no inner withdrawal");
         assertEq(quote.balanceOf(address(book)), held);
     }
 
     // ------------------------------------------------------------ the callback
 
-    /// The lock is open for the callback: every entry runs inside it, those that lock (a deposit, a withdrawal, a
-    /// wallet takeThenRest, a multicall, a fee collection) included.
+    /// The lock is open for the callback: every entry but `flash` runs inside it, those that lock (a deposit, a
+    /// withdrawal, a wallet takeThenRest, a multicall, a fee collection) included; what leaves is not the flashed token
+    /// (quote here): a withdrawal of base, a takeThenRest paying base to the wallet.
     function test_flash_callback_may_call_every_entry() public {
         address a = _plain(T, false, LOT);
         FlashBorrower f = _fb();
@@ -387,7 +532,7 @@ contract OloFlashTest is OloBase {
         uint32 p1 = _pos();
         uint32 p2 = _pos();
         MarketWord k = OloOps.key(c);
-        bytes[] memory calls = new bytes[](14);
+        bytes[] memory calls = new bytes[](13);
         calls[0] = _dep(quote, 1);
         calls[1] = abi.encodeCall(book.place, (k, OloOps.placeW(false, T + 5, LOT, p1, 0)));
         calls[2] = abi.encodeCall(book.modify, (k, OloOps.tagW(c, OloOps.modifyW(p1, T + 6, 2 * LOT, 0))));
@@ -403,18 +548,19 @@ contract OloFlashTest is OloBase {
         calls[7] = OloOps.batchCalldata(book.manageBatchSubs.selector, c, OloOps.postW(true, 0, T - 10, LOT, 2));
         calls[8] = OloOps.batchCalldata(book.manageBatchSubs.selector, c, OloOps.maskW(OloOps.CANCEL, 0, 0, 0x3));
         calls[9] = abi.encodeCall(book.multicall, (0, bytes.concat(OloOps.header(c), OloOps.deposit(quoteId, 1))));
-        calls[10] = _wd(quote, 1);
-        calls[11] = abi.encodeCall(book.collectFees, (address(quote)));
+        calls[10] = _wd(base, 1);
+        calls[11] = abi.encodeCall(book.collectFees, (address(base)));
         calls[12] = abi.encodeCall(book.warmPool, (m, 50_000, 1));
-        calls[13] = _flashCall(base, LOT, _none());
         FlashBorrower.Step[] memory s = new FlashBorrower.Step[](calls.length);
         for (uint256 i; i < calls.length; ++i) {
             s[i] = FlashBorrower.Step(address(0), false, calls[i]);
         }
         uint256 walletBase = base.balanceOf(address(f));
         f.run(address(quote), LOT, s);
-        assertEq(f.callbacks(), 2);
-        assertEq(base.balanceOf(address(f)) - walletBase, LOT, "the wallet takeThenRest delivered");
+        assertEq(f.callbacks(), 1);
+        assertEq(
+            base.balanceOf(address(f)) - walletBase, LOT + 1, "the wallet takeThenRest delivered, and the withdrawal"
+        );
         assertFalse(PoolWord.wrap(book.orderWord(c, p1)).isLive(), "the order cancelled");
         assertEq(book.orderWord(c, 50_000), 1 << 94, "the position warmed");
     }
@@ -583,7 +729,7 @@ contract OloFlashTest is OloBase {
 
     /// A flash of `amount` is a deposit of it, the program, and its withdrawal: the same program succeeds or fails
     /// alike both ways, and leaves the same accounts, orders and holdings (the wallet `amount` richer the second way,
-    /// which minted it).
+    /// which minted it), unless it withdraws quote, the flashed token, which stays in under the flash (FlashLocked).
     function testFuzz_flash_is_a_deposit_repaid(uint256 seed) public {
         address a = _plain(T, false, 5 * LOT);
         address b = _plain(T + 1000, true, 5 * LOT);
@@ -591,9 +737,9 @@ contract OloFlashTest is OloBase {
         quote.mint(address(f), 1e20);
         base.mint(address(f), 1e20);
         uint256 amount = bound(seed, 1, 1e13);
-        FlashBorrower.Step[] memory p = _program(seed >> 64, a, b);
+        (FlashBorrower.Step[] memory p, bool sendsQuote) = _program(seed >> 64, a, b);
         uint256 snap = vm.snapshotState();
-        (bool ok1,) = address(f).call(abi.encodeCall(f.run, (address(quote), amount, p)));
+        (bool ok1, bytes memory ret1) = address(f).call(abi.encodeCall(f.run, (address(quote), amount, p)));
         uint256[8] memory s1 = _state(f, a, b);
         vm.revertToState(snap);
         quote.mint(address(f), amount);
@@ -605,6 +751,12 @@ contract OloFlashTest is OloBase {
         p2[p.length] = FlashBorrower.Step(address(0), false, _wd(quote, amount));
         (bool ok2,) = address(f).call(abi.encodeCall(f.execSteps, (p2)));
         uint256[8] memory s2 = _state(f, a, b);
+        if (sendsQuote) {
+            // never under the flash; and where the deposit's way goes through, refused for sending the token out
+            assertFalse(ok1, "a program that sends the flashed token out");
+            if (ok2) assertEq(bytes4(ret1), IOloBookBase.FlashLocked.selector);
+            return;
+        }
         assertEq(ok1, ok2, "succeeds alike");
         if (!ok1) return;
         for (uint256 i; i < 8; ++i) {
@@ -614,8 +766,13 @@ contract OloFlashTest is OloBase {
     }
 
     /// Up to four steps: withdrawals and deposits of quote, buys from `a`, sells to `b`, a bid placed and cancelled,
-    /// withdrawals of base; amounts small against what the contract holds, so no transfer fails on its holdings.
-    function _program(uint256 r, address a, address b) internal view returns (FlashBorrower.Step[] memory s) {
+    /// withdrawals of base; amounts small against what the contract holds, so no transfer fails on its holdings. And
+    /// whether a step withdraws quote.
+    function _program(uint256 r, address a, address b)
+        internal
+        view
+        returns (FlashBorrower.Step[] memory s, bool sendsQuote)
+    {
         uint256 n = r % 5;
         r >>= 3;
         uint256 len;
@@ -626,6 +783,7 @@ contract OloFlashTest is OloBase {
             r >>= 40;
             if (kind == 0) {
                 s[len++] = FlashBorrower.Step(address(0), false, _wd(quote, x));
+                sendsQuote = true;
             } else if (kind == 1) {
                 s[len++] = FlashBorrower.Step(address(0), false, _dep(quote, x));
             } else if (kind == 2) {

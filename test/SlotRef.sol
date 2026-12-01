@@ -389,9 +389,10 @@ library SlotRef {
                 bool noFills = old == 0 || baseAt(set, i) == old >> 31;
                 if (sameOrder && noFills) sums.badSame = true;
                 bool kept = sameOrder && !noFills;
-                // a tick off the grid or the spacing; else no unit, or worth less than minQuote
+                // a tick off the grid or the spacing; else no unit, or worth less than minQuote, but for a kept
+                // sub-order, which rests on at what a take left it (no unit is refused all the same)
                 if (!makerTick(mk, tick)) sums.badTick = true;
-                else if (!worthMin(mk, tick, stored)) sums.badSize = true;
+                else if (kept ? stored == 0 : !worthMin(mk, tick, stored)) sums.badSize = true;
                 if (!m.newBid[i]) sums.baseOut += stored; // an ask escrows base
                 // a bid quote, up; a kept bid's the refund above, down, so the two cancel
                 else sums.quoteOut += kept ? quoteDown(stored, tick) : quoteUp(stored, tick);

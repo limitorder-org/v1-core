@@ -12,7 +12,8 @@ import {MockERC20} from "./utils/MockERC20.sol";
 /// The maker share is the version's, in its C: a share change makes the market's next version, and an order settles at
 /// the share of the version it rests in, whenever it settles. A take holds the whole fee, and a settle that pays fills
 /// (claim, a cancel or modify with fills, a batch claim, cancel, modify or replace) gives the maker floor(fee x share)
-/// and the pot the rest, the fee being floor(amount x P x feePpm) per order. Every path that rests an order rests it in
+/// and the pot the rest, the fee being floor(amount x P x feePpm) per order (a batch operation splits its sub-orders'
+/// fees once, summed). Every path that rests an order rests it in
 /// the market's current version, so its fills settle at the share current when it was placed; a path that would rest
 /// an order again in an older version (a modify, a batch replace or modify, a multicall PLACE or MODIFY under that
 /// version's C) reverts MarketFrozen, and the maker cancels (at the old share) and places again.
@@ -510,5 +511,59 @@ contract OloShareTest is OloBase {
         vm.prank(a);
         book.cancel(OloOps.key(cBig), OloOps.tagW(cBig, OloOps.posW(8, 0x02)));
         assertEq(book.balanceOf(bigId, address(0)), fee);
+    }
+
+    /// A batch operation splits its sub-orders' fees once, summed, each floored on its own (`_batchFlows`): the maker's
+    /// part floor(sum x share) can pass the parts floored one by one by a wei a sub-order past the first, taken from
+    /// the pot (Known issues). Four asks of 20,000 base wei at T (P = 1) taken whole
+    /// earn a fee of floor(20,000 x 50 ppm) = 1 wei each, the taker paying 80,004; one cancel of the four settles them
+    /// at once, four cancels of one as four pool orders settle. At 7,500 bps one cancel gives the maker 3 of the fee
+    /// and the pot 1, four give the maker 0 and the pot 4; at 5,000 2 and 2 against 0 and 4; at 0 and 10,000 they
+    /// agree.
+    function test_a_batch_operation_splits_its_fees_once() public {
+        uint16[4] memory shares = [uint16(7_500), 5_000, 0, 10_000];
+        uint256[4] memory once = [uint256(3), 2, 0, 4];
+        uint256[4] memory oneByOne = [uint256(0), 0, 0, 4];
+        for (uint256 k; k < 4; ++k) {
+            _setMarketShare(shares[k]);
+            (uint256 maker, uint256 pot) = _settleFour(true);
+            assertEq(maker, 80_000 + once[k], "one cancel: the proceeds and the maker's part of the sum");
+            assertEq(pot, 4 - once[k], "one cancel: the pot the rest");
+            (maker, pot) = _settleFour(false);
+            assertEq(maker, 80_000 + oneByOne[k], "four cancels: the proceeds and each part floored");
+            assertEq(pot, 4 - oneByOne[k], "four cancels: the pot the rest");
+        }
+    }
+
+    /// A fresh maker's slot of four asks of 20,000 base wei at T, taken whole, then cancelled at once (`grouped`) or
+    /// sub-order by sub-order: what the cancels added to the maker's quote account and to the pot.
+    function _settleFour(bool grouped) internal returns (uint256 makerGain, uint256 potGain) {
+        address mk = _maker();
+        uint256[4] memory orders;
+        for (uint256 i; i < 4; ++i) {
+            orders[i] = OloOps.sub(T, 20_000);
+        }
+        vm.prank(mk);
+        _mb(c, OloOps.batchW(OloOps.POST, false, 1, 0, 0, orders));
+        vm.prank(taker);
+        (uint256 got, uint256 paid) = book.take(
+            OloOps.key(c),
+            OloOps.batchList(OloOps.slotGroupAt(mk, 1, 0xf, T)),
+            OloOps.tagW(c, OloOps.takeW(true, 80_000, 0))
+        );
+        assertEq(got, 80_000, "the four asks taken whole");
+        assertEq(paid, 80_004, "80,000 and a fee of 1 wei a sub-order");
+        uint256 q0 = _bal(mk, quote);
+        uint256 p0 = _pot(quote);
+        vm.startPrank(mk);
+        if (grouped) {
+            _mb(c, OloOps.maskW(OloOps.CANCEL, 1, 0, 0xf));
+        } else {
+            for (uint256 i; i < 4; ++i) {
+                _mb(c, OloOps.maskW(OloOps.CANCEL, 1, 0, uint8(1 << i)));
+            }
+        }
+        vm.stopPrank();
+        return (_bal(mk, quote) - q0, _pot(quote) - p0);
     }
 }
