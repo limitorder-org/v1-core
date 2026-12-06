@@ -167,6 +167,8 @@ abstract contract OloBookTakes is OloBookBatches {
     // op 0 | market 1 | flags 2 | amount 3-16 | maxLeft 17-26 | list length 27-28, then the list. Flags: bit 0 buyBase,
     // QUOTE 0x02, FOK 0x80; or REST 0x04 with the rest's probes at bits 4-6, `takeThenRest`'s shape (base mode, no
     // fill-or-kill), where maxLeft's bytes hold the limit tick (17-20, below 2^26) and the rest's position (21-24).
+    // With REST bytes 25-26 are not read, and without FOK maxLeft is not used: an op with anything there runs as one
+    // with zeros there, and the Ops event logs the stream as sent.
     uint256 internal constant OP_TAKE_FLAGS_AT = 232;
     uint256 internal constant OP_TAKE_AMOUNT_AT = 120;
     uint256 internal constant OP_TAKE_MAX_LEFT_AT = 40;

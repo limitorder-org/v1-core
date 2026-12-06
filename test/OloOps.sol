@@ -42,7 +42,8 @@ library OloOps {
         );
     }
 
-    /// TAKE with REST: flags 0x04 | probes << 4 | buyBase, and in maxLeft's bytes the limit tick u32 | pos u32 | 0 u16.
+    /// TAKE with REST: flags 0x04 | probes << 4 | buyBase, and in maxLeft's bytes the limit tick u32 | pos u32 | a u16
+    /// that is not read (zeros here).
     function takeRestOp(
         uint8 ci,
         bool buyBase,

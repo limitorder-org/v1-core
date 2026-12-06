@@ -101,8 +101,12 @@ interface IOloSentinel {
     /// @notice The admin, or the guardian for any op but a guardian change (NotCanceller), cancels each of `ops`, as
     /// scheduled: the op its key holds must be this very op, and live (NotScheduled when the key holds none, another
     /// op, or one expired or stale; UnknownOp or MalformedOp when an op does not decode). A cancel names the op it
-    /// stops, as `execute` names the op it runs: one sent against an op that the admin has since cancelled and
-    /// replaced under the same key reverts, and the replacement stays scheduled.
+    /// stops, as `execute` names the op it runs, by its bytes and not by the schedule it waits in. One sent against an
+    /// op that the admin has since cancelled and replaced under the same key by an op of other bytes reverts, and the
+    /// replacement stays scheduled. One sent against an op that was since cancelled, or expired, and scheduled again
+    /// with the same bytes stops the new schedule: the op, scheduled once more, waits the delay again. A canceller
+    /// whose multisig signed a cancel voids that signed transaction (another at its nonce) once the schedule it was
+    /// signed for is gone.
     /// @param ops The ops, as scheduled (each `Scheduled` event's `op`)
     function cancel(bytes[] calldata ops) external;
 
