@@ -345,6 +345,41 @@ contract OloSentinelTest is OloSentinelBase {
         assertEq(e, 0, "X cancelled");
     }
 
+    /// A cancel names an op by its bytes, as an execute does, not by its schedule. The
+    /// guardian signs a cancel of a fee change X; before it lands the admin cancels X itself and schedules the same X
+    /// again. The key then holds X's bytes, so the guardian's cancel stops the second schedule, and X, scheduled a
+    /// third time, waits a delay from then. The same after an expiry: X expires unrun, is scheduled again, and the
+    /// cancel signed for the first schedule stops that one. Docs only: a canceller's Safe voids a signed cancel whose
+    /// schedule is gone, and signs a cancel of the new schedule if it still means one.
+    function test_a_cancel_names_an_op_by_its_bytes() public {
+        bytes memory x = _fee(m, 60);
+        bytes32 key = sentinel.keyOf(x);
+        bytes[] memory signed = _one(x); // the cancel the guardian signed against the first schedule
+        uint256 t0 = vm.getBlockTimestamp();
+        assertEq(_schedule(x), t0 + DAY);
+        vm.warp(t0 + 3 hours);
+        vm.prank(ADMIN);
+        sentinel.cancel(_one(x));
+        assertEq(_schedule(x), t0 + DAY + 3 hours, "the second schedule waits its own delay");
+        // the guardian's cancel lands, 20 hours in
+        vm.warp(t0 + 20 hours);
+        vm.prank(GUARDIAN);
+        sentinel.cancel(signed);
+        (bytes32 h, uint64 e) = sentinel.pending(key);
+        assertEq(h, 0);
+        assertEq(e, 0, "the second schedule is gone");
+        // a third schedule waits a day from now: 17 hours after the second would have run
+        uint256 eta = _schedule(x);
+        assertEq(eta, t0 + DAY + 20 hours);
+        // after an expiry too
+        vm.warp(eta + 7 days + 1);
+        _schedule(x);
+        vm.prank(GUARDIAN);
+        sentinel.cancel(signed);
+        (, e) = sentinel.pending(key);
+        assertEq(e, 0, "the schedule after the expiry is gone");
+    }
+
     /// The guardian cancels any op but a guardian change: the admin replaces a guardian gone wrong, a delay later.
     function test_guardian_cannot_cancel_a_guardian_change() public {
         address next = address(0x6A2E);

@@ -522,6 +522,57 @@ contract OloTakeOpTest is OloBase {
         _expectRevert(taker, 0, _mc(OloOps.takeRestOp(0, true, 0, 3 * LOT, type(uint32).max, _pos(), list)), bad);
     }
 
+    /// The stream the Ops event among `logs` carries.
+    function _sent(Vm.Log[] memory logs) internal view returns (bytes memory stream) {
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == address(book) && logs[i].topics[0] == IOloBookBase.Ops.selector) {
+                stream = abi.decode(logs[i].data, (bytes));
+            }
+        }
+    }
+
+    /// A REST's bytes 25-26, the last two of maxLeft's ten, are not read: nothing checks
+    /// them, and an op with 0xBEEF there runs as the same op with zeros there. A buy of 7 lots over an ask of 5 at
+    /// T + 1, the rest at T, through the wallet, and a DEPOSIT of 1 after it so that the stream logs its Ops event:
+    /// the taker pays and receives the same wei, the rest's word is the same and so is every other event; the Ops
+    /// event, the stream as sent, carries the two bytes, so it differs in them and nowhere else.
+    function test_rest_does_not_read_its_bytes_25_26() public {
+        uint32 pos = _pos();
+        bytes memory zeros = OloOps.takeRestOp(0, true, 0, 7 * LOT, T, pos, OloOps.poolList(_poolEntry(asks[0])));
+        bytes memory junk = bytes.concat(zeros);
+        junk[25] = 0xBE;
+        junk[26] = 0xEF;
+        bytes memory deposit = OloOps.deposit(quoteId, 1);
+        uint256 base0 = book.balanceOf(baseId, taker) + base.balanceOf(taker);
+        uint256 quote0 = book.balanceOf(quoteId, taker) + quote.balanceOf(taker);
+        uint256 snap = vm.snapshotState();
+        vm.recordLogs();
+        vm.prank(taker);
+        book.multicall(0x02, _mc(bytes.concat(zeros, deposit)));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        Seen memory a = _seen(pos, logs);
+        assertEq(_sent(logs), _mc(bytes.concat(zeros, deposit)), "the stream as sent");
+        // what the op did: 5 lots bought at T + 1 with their fee (5,000,050 and 251), 2 lots resting as a bid at T
+        assertEq(a.b - base0, 5 * LOT, "5 lots bought");
+        assertEq(quote0 - a.q, _cost(5) + 2 * _lq(T), "the fills with their fee, and the rest's escrow");
+        assertEq(quote0 - a.q, 7_000_301);
+        assertTrue(a.word != 0, "the rest");
+        vm.revertToState(snap);
+        vm.recordLogs();
+        vm.prank(taker);
+        book.multicall(0x02, _mc(bytes.concat(junk, deposit)));
+        logs = vm.getRecordedLogs();
+        Seen memory b = _seen(pos, logs);
+        assertEq(_sent(logs), _mc(bytes.concat(junk, deposit)), "the stream as sent, the two bytes with it");
+        assertEq(b.b, a.b, "base");
+        assertEq(b.q, a.q, "quote");
+        assertEq(b.word, a.word, "the rest's word");
+        assertEq(b.logs.length, a.logs.length, "log count");
+        for (uint256 i; i < a.logs.length; ++i) {
+            assertEq(b.logs[i], a.logs[i], "a log");
+        }
+    }
+
     /// The REST's probes, as `takeThenRest`'s. The position named is an order's, and so are the three after it (the
     /// fixture's asks and bids): three probes find every one busy and the call reverts SlotBusy, fills included; four
     /// reach the free one after them, where the rest lands, logged there.

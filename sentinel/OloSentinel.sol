@@ -130,7 +130,9 @@ contract OloSentinel is IOloSentinel {
             if (!byAdmin && key == _globalKey(IOloSentinel.setGuardian.selector)) revert NotCanceller();
             Op storage op = _ops[key];
             // this very op, as `execute` requires it: a cancel sent against an op that the admin has since cancelled
-            // and replaced under the same key finds another op there, and leaves it
+            // and replaced under the same key finds another op there, and leaves it. An
+            // op is its bytes, here as there: scheduled again with the same bytes, it is this very op to a cancel
+            // sent against its first schedule, which stops the second
             if (!_live(op) || op.opHash != keccak256(data)) revert NotScheduled(key);
             delete _ops[key];
             emit Cancelled(key, msg.sender);

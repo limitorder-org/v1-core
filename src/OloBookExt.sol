@@ -300,7 +300,9 @@ contract OloBookExt is IOloBookExt, IOloBookRelease, OloBookBase {
     /// @notice A TAKE op with REST (OloBookTakes' layout): `takeThenRest`'s fills and rest, settled by nothing here:
     /// the fills' flows and the rest's escrow (the token the take pays, as there) are returned, signed, for the
     /// multicall's ledger. The fills are in version `c`; the rest in the market's current version, the caller
-    /// admitted again as a maker. Logs the Take event, then the rest's Placed, as `takeThenRest` does.
+    /// admitted again as a maker. Logs the Take event, then the rest's Placed, as `takeThenRest` does. Of maxLeft's
+    /// bytes it reads the limit (17-20) and the position (21-24): the last two (25-26) are not read, and nothing
+    /// checks them.
     function _takeRestOp(MarketWord c, uint256 opWord, uint256 flags, bytes calldata list)
         internal
         returns (int256 quoteFlow, int256 baseFlow)

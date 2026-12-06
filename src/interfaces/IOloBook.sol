@@ -308,10 +308,12 @@ interface IOloBookCore is IOwned2Step, IOloBookBase {
     /// stream's other wallet flows; by the caller's callback with CALLBACK). TAKE 0x07: c u8 | flags u8 | amount
     /// u112 | maxLeft u80 | len u16 | list (29 bytes and the list, `take`'s list): `take` over the list in the version
     /// the header word names (K: the current one), flags bit 0 buyBase, 0x02 quote mode, 0x80 fill-or-kill with maxLeft
-    /// its tolerance, any other bit BadFlags; or REST 0x04 with the rest's probes at bits 4-6 (no quote mode, no
-    /// fill-or-kill): `takeThenRest`, maxLeft's bytes holding the limit tick (u32 below 2^26, TickOutOfRange otherwise,
-    /// whatever is left) and the rest's position (u32), what the fills leave resting at the limit in the market's
-    /// current version as `takeThenRest`'s rest does. The TAKE ops lead the stream: one after any other op is BadOp.
+    /// its tolerance (without the bit maxLeft means nothing, as in `take`), any other bit BadFlags; or REST 0x04 with
+    /// the rest's probes at bits 4-6 (no quote mode, no fill-or-kill): `takeThenRest`, maxLeft's bytes holding the
+    /// limit tick (u32 below 2^26, TickOutOfRange otherwise, whatever is left), the rest's position (u32) and a last
+    /// u16 that is not read (the op's bytes 25-26, counted from its code: whatever they hold the op does the same, and
+    /// the Ops event logs them as sent), what the fills leave resting at the limit in the market's current version as
+    /// `takeThenRest`'s rest does. The TAKE ops lead the stream: one after any other op is BadOp.
     /// Each logs its Take event (and a rest's Placed) as it runs, so a stream's takes are logged before its Ops event,
     /// the order its ops ran in, and a stream of TAKE ops alone logs no Ops. A take's flows, and a rest's escrow, join
     /// the stream's and settle by `settle` with them: what a later CLAIM or CANCEL releases pays for an earlier take.
