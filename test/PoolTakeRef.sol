@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BUSL-1.1
-// Copyright (c) 2026 YOU LI.
+// Copyright (c) 2026 Limitorder Technology Pte. Ltd.
 pragma solidity 0.8.38;
 
 /// The position segment's loop (OloBookTakes._fillList) in its plainest Solidity, one entry at a time, for reading

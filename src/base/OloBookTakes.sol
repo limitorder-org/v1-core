@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BUSL-1.1
-// Copyright (c) 2026 YOU LI. Patent pending.
+// Copyright (c) 2026 Limitorder Technology Pte. Ltd. Patent pending.
 pragma solidity 0.8.38;
 
 import {OloBookBatches} from "./OloBookBatches.sol";

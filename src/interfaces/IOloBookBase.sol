@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 YOU LI.
+// Copyright (c) 2026 Limitorder Technology Pte. Ltd.
 pragma solidity ^0.8.8;
 
 /// @title OloBook's errors, events and listing state, shared by the OLO EVM contract and its extension
