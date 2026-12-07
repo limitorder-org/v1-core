@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BUSL-1.1
-// Copyright (c) 2026 YOU LI.
+// Copyright (c) 2026 Limitorder Technology Pte. Ltd.
 pragma solidity 0.8.38;
 
 /// @title The owner of an OloBook, every owner call behind a delay

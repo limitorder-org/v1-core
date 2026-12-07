@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BUSL-1.1
-// Copyright (c) 2026 YOU LI.
+// Copyright (c) 2026 Limitorder Technology Pte. Ltd.
 pragma solidity 0.8.38;
 
 import {C_KEY_MASK, C_TAG, TAG_CARRIED} from "../src/types/Market.sol";

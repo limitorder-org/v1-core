@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 YOU LI.
+// Copyright (c) 2026 Limitorder Technology Pte. Ltd.
 pragma solidity ^0.8.8;
 
 /// @notice A market's config word C: baseId 0-31 | quoteId 32-63 | spacing 64-73 | minQuote 74-169 | proprietary 170
