@@ -68,7 +68,7 @@ formulas and a worked example.
 \hypertarget{sec:2.2}{%
 \subsection{Operator-run central limit order books}\label{sec:2.2}}
 
-The central limit order book is the venue of record in every mature
+The central limit order book is the venue of records in every mature
 market: makers rest priced orders, takers execute against them, and an
 engine ranks by price and then by time. Run by an exchange, a broker or
 a bank, it executes well because one operator holds the book, the queue
@@ -82,15 +82,14 @@ and some venues process cancels ahead of incoming orders to protect
 makers, a choice some of them publish \cite{r31}. Crypto venues that
 keep the book with a sequencer or in validator memory and settle on
 chain inherit the model, with a prover \cite{r32} or a validator set
-\cite{r33} in place of the exchange. The family fails R1 wherever the
-operator holds the assets and R5 wherever the matching is neither logged
+\cite{r33} in place of the exchange. The family fails \textbf{R1} wherever the operator holds the assets and \textbf{R5} wherever the matching is neither logged
 in public nor proven.
 
 \hypertarget{sec:2.3}{%
 \subsection{On-chain order books}\label{sec:2.3}}
 
 Keeping the whole book on chain, as sorted state the contract maintains,
-meets R1 to R5 at once, and it has been built: Clober's LOBSTER
+meets \textbf{R1} to \textbf{R5} at once, and it has been built: Clober's LOBSTER
 \cite{r15,r34,r35} is the reference. The cost of that design is state: a
 sorted book stores one record per order, one per non-empty price level
 and an index over the levels, and every placement, cancellation and fill
@@ -132,7 +131,7 @@ On-chain order book \cite{r15,r34,r35} & yes & yes & yes & yes & yes & no: 0.74 
 \hypertarget{sec:3}{%
 \section{The Open Limit Order design}\label{sec:3}}
 
-Open Limit Order, OLO, is a design concept built on two principles,
+Open Limit Order (\textbf{OLO}), is a design concept built on two principles,
 efficiency and openness: a lean contract and open matching.
 
 \textbf{Lean Contract:} The contract, the costly part of any venue,
