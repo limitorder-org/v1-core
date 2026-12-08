@@ -1,0 +1,77 @@
+%% Open Limit Order (OLO): whitepaper, in the ACM proceedings template
+%% (acmart, sigconf format, as the ACM's own sample-sigconf.tex sets it up).
+%% Build: latexmk -pdf main.tex   (pdfLaTeX; acmart and its fonts come with TeX Live / MacTeX and Overleaf)
+%% "nonacm": not an ACM publication, so no ACM copyright block, conference line or ACM Reference Format.
+\documentclass[sigconf,nonacm]{acmart}
+
+%% ---------------------------------------------------------------- packages acmart does not load
+\usepackage{array,tabularx}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,frame=single,framerule=0.4pt,
+        rulecolor=\color{black!35},columns=fullflexible,keepspaces=true,
+        xleftmargin=3pt,xrightmargin=3pt,aboveskip=6pt,belowskip=6pt}
+\usepackage{tikz}
+\input{figures/olo-styles.tex}
+\usepackage{xurl}
+\providecommand{\tightlist}{}
+\numberwithin{equation}{section}
+
+
+
+%% ---------------------------------------------------------------- placeholders
+\definecolor{oloplaceholder}{HTML}{8A3B00}
+\newcommand{\placeholder}[1]{{\color{oloplaceholder}[\textbf{Placeholder:} #1]}}
+
+\input{frontmatter.tex}
+
+\hypersetup{
+  pdftitle={Open Limit Order (OLO): Whitepaper},
+  pdfauthor={Limit Order Labs},
+  pdfsubject={Whitepaper, 7 December 2026},
+}
+
+\begin{document}
+
+%% ---------------------------------------------------------------- title block
+\title{Open Limit Order (OLO)}
+\subtitle{\olodateline}
+
+\author{Limit Order Labs}
+\email{r@limitorder.org}
+
+
+\renewcommand{\shortauthors}{Limit Order Labs}
+\renewcommand{\shorttitle}{Open Limit Order (OLO)}
+
+\begin{abstract}
+\input{abstract.tex}
+\end{abstract}
+
+\keywords{on-chain limit order book, decentralized exchange, open matching, price safety, non-custodial trading, batch orders, EVM gas cost, agentic finance}
+
+\maketitle
+
+%% the licence as an unnumbered first-page footnote
+\begingroup\renewcommand\thefootnote{}\footnotetext{\ololicence}\endgroup
+
+%% ---------------------------------------------------------------- body
+\input{body.tex}
+
+%% ---------------------------------------------------------------- references
+%% ACM's reference style; entries in olo-references.bib (keys r1 to r37 keep the doc's numbering)
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{olo-references}
+
+%% ---------------------------------------------------------------- appendices
+\appendix
+%% appendix headings read "Appendix A", "Appendix B"; \ref and equation numbers keep plain A, B
+\makeatletter
+\def\@seccntformat#1{\ifnum\pdfstrcmp{#1}{section}=0 APPENDIX~\fi\csname the#1\endcsname\quad}
+\makeatother
+\input{appendix.tex}
+
+%% ---------------------------------------------------------------- disclaimer
+\section*{Disclaimer}
+\olodisclaimer
+
+\end{document}

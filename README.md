@@ -104,6 +104,10 @@ when they exist, and fail if a source changed since that build; rebuild after an
   what it relies on, what memory it touches, and the tests that hold it; the rules, and the tests around the Solidity
 - [docs/LINT.md](docs/LINT.md): the `forge lint src` and `forge lint sentinel` triage: every warning class, and why
   none calls for a change
+- [docs/whitepaper/](docs/whitepaper/): the OLO whitepaper and its companion article, "OLO Book: cost model and gas
+  measurements", each as a PDF with its LaTeX source; `check_figures.py` and `check_companion.py` recompute every
+  derived figure of the two papers from the gas benches' output (the whitepaper's Appendix B and the companion's
+  Section 7 give the commands)
 
 ## License
 
@@ -111,4 +115,5 @@ Source-available, not open source (the interfaces aside). Open Limit Order v1 Co
 Source License 1.1 (BUSL-1.1): see [LICENSE](LICENSE) for the Licensor, the Change Date and the Change License, and
 [NOTICE](NOTICE). The interfaces, `src/interfaces/`, are MIT ([LICENSE-MIT](LICENSE-MIT)), so an integration may
 import them in production. Patent pending. For licensing, contact licensing@limitorder.org. `lib/forge-std` keeps its
-own license (MIT or Apache-2.0).
+own license (MIT or Apache-2.0). The papers in `docs/whitepaper/` and their LaTeX source are all rights reserved, not
+BUSL-1.1, and its two check scripts are MIT, as NOTICE states.

@@ -1,0 +1,329 @@
+\section{Scope}\label{sec:1}
+
+This article carries what the whitepaper \cite{c1} cites in Section 4, Section 5.3 and Appendix B: the cost model, the least cost of a sorted level book with the index-cost table behind it, the fourteen-row table of OloBook against that least, the batch fits and the take cost lines. It adds no claim to the paper; it shows where the paper's numbers come from, so that each can be checked and recomputed.
+
+\textbf{Conventions.} Every measured figure is for OloBook at commit 8ae05c4 on the project's test market (Section 4.1). Each call is its own transaction with the 21,000 intrinsic gas included. Frame gas is the gas a call uses before any refund; receipt gas is what the transaction is charged, the refund deducted (Section 2.3). Single operations and takes are reported as frame gas, ladders and modifications as receipt gas, as in the paper. A ratio is measured gas over the bound, rounded to two places; below 1, no book of the class can be as cheap.
+
+\textbf{Out of scope.} No deployed book, AMM swap or other implementation was measured: every comparison is with an analytic bound. Layer-2 data fees and fiat costs are not covered.
+
+\section{Cost model}\label{sec:2}
+
+Gas on the EVM is the sum of a fixed charge per transaction, a charge per byte of calldata, the execution of each opcode, and the storage words read and written. For the operations of an order book the storage terms dominate, so the model counts them exactly and leaves the rest to a residual.
+
+\subsection{EVM cost schedule}\label{sec:2.1}
+
+The constants are those of the Cancun schedule, with which the reference implementation is built (evm\_version cancun) \cite{c2}:
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\renewcommand{\thetable}{1}
+\caption{The schedule used throughout.}
+\label{tab:1}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{1.4cm}}
+\toprule
+\textbf{Term} & \textbf{Symbol} & \textbf{Gas} & \textbf{Source} \\
+\midrule
+Intrinsic gas of a transaction & $G_{\mathrm{int}}$ & 21,000 & \cite{c2} \\
+Write a word from zero, cold & $s_0$ & 22,100 (20,000 + 2,100) & \cite{c4} \\
+Rewrite a nonzero word, cold & $s_1$ & 5,000 (2,900 + 2,100) & \cite{c4} \\
+Read a word, cold & r & 2,100 & \cite{c4} \\
+Read or write a word already accessed & — & 100 & \cite{c4} \\
+Calldata, a nonzero byte / a zero byte & — & 16 / 4 & \cite{c3} \\
+Transient storage, a read or a write & — & 100 & \cite{c6} \\
+Refund & — & at most one fifth of the gas used & \cite{c5} \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+A transaction then costs
+
+\begin{equation}
+G = G_{\mathrm{int}} + G_{\mathrm{data}} + G_{\mathrm{exec}} + s_0\,|W_0| + s_1\,|W_1| + r\,|R| \tag{2.1}
+\end{equation}
+
+with $W_0$ the distinct words it writes from zero, $W_1$ those it rewrites from a nonzero value and R those it only reads, each counted once at its first, cold, access; $G_{\mathrm{data}}$ is the calldata charge and $G_{\mathrm{exec}}$ everything else: arithmetic, hashing, memory, logs and the warm accesses after the first.
+
+Two later changes bear on the figures. EIP-7623 \cite{c7}, activated with the Pectra upgrade on 7 May 2025, floors a transaction's gas at 21,000 + 10θ, θ the zero bytes of its calldata plus four times the nonzero bytes; the floor binds only on transactions that carry data and do little else, and on none of the operations here (Section 6). EIP-7825 \cite{c8}, activated with the Fusaka upgrade on 3 December 2025, caps a transaction at $2^{24}$ = 16,777,216 gas, which limits how many orders one take can name (Section 6). Neither changes the storage terms, so the bounds of Section 3 hold under the schedule in force. Re-run under evm\_version osaka, the schedule of the Fusaka upgrade, every GasBench row is unchanged to the gas.
+
+\subsection{Storage words, calldata and execution}\label{sec:2.2}
+
+\textbf{Storage.} The first access to a word in a transaction is cold and costs 2,100 more than a warm one \cite{c4}; a write from zero costs 20,000 on top and a rewrite 2,900. A word written once and never returned to zero is therefore rewritten at $s_1$ = 5,000 for the life of the book, while a word cleared to zero earns a refund but costs $s_0$ = 22,100 the next time it is written. OloBook never returns a word to zero: a cancelled position keeps a marker and a used batch slot keeps both its words nonzero, so the next order pays $s_1$, not $s_0$ (\cite{c1}, Section 4.3).
+
+\textbf{Calldata.} A byte costs 16 gas if nonzero and 4 if zero \cite{c3}. A take names its orders in calldata instead of reading them from an index. A single-order entry is a position of 4 bytes and a tick of 4, at most 128 gas. A slot group is a maker of 20 bytes, a slot of 2, a mask of 1 and a tick of 4 for each order named: 39 bytes for a full slot, at most 624 gas, 156 an order. Each segment of entries carries a 3-byte header, and every call carries the 32-byte market word, at most 512 gas.
+
+\textbf{Execution.} Hashing, memory, logs and arithmetic make the residual. For a single placement the model is
+
+\begin{equation}
+G_{\mathrm{place}} = G_{\mathrm{int}} + s_\sigma + s_1 + r + \varepsilon, \qquad s_\sigma \in \{s_0, s_1\} \tag{2.2}
+\end{equation}
+
+the position word ($s_0$ if never written, $s_1$ if reused), the maker's account word ($s_1$), the cold read of the market's current version (r) and a residual ε. The measurements fit it exactly: a placement into a never-written position costs 54,140 gas and into a reused one 37,040, which leaves ε = 3,940 in both, and their difference, 17,100, is $s_0$ − $s_1$ to the gas.
+
+\subsection{Refunds, frame gas and receipt gas}\label{sec:2.3}
+
+A transaction that clears a word to zero, or returns it within the transaction to the value it started with, earns a refund, paid at the end and capped at one fifth of the gas used \cite{c5}. Frame gas is the gas a call uses before refunds; receipt gas, what the sender pays, is frame gas less the refund, so
+
+\begin{equation}
+G_{\mathrm{receipt}} \;\ge\; \tfrac{4}{5}\, G_{\mathrm{frame}} \tag{2.3}
+\end{equation}
+
+Ladders and modifications are reported as receipt gas, as the paper does, because a level book's operations of that kind earn refunds when they empty a level, and receipt gas is what either book's maker pays. When a bound is compared with a receipt figure it is scaled by 4/5, the most a refund can take off it: a level book that earned the largest refund the cap allows would pay 4/5 of its frame bound. The scaling lowers the bound and makes the comparison harder for OloBook; the rows marked (receipt) in Table 2 use it.
+
+\section{The least cost of a sorted level book}\label{sec:3}
+
+A level book holds n orders on L non-empty price levels out of T ticks. It keeps one word per order, one per non-empty level (the level's aggregate size and its queue pointers) and an index over the levels that finds the best one. Every placement, cancellation and fill must keep the three consistent, so by (2.1) it pays for the words it touches in each.
+
+\textbf{Definition (the least cost).} The least cost $G^{\ast}$ of an operation is the fewest gas any level book must pay for it under the schedule of Table 1: the intrinsic gas plus the cold access of the fewest storage words the operation must read or write, with calldata, hashing, logs and execution counted as zero. It is a floor for the class, whatever the index. It is not the cost of any deployed book, which pays its index and its execution on top (Section 3.1), and a design outside the class, as OLO is, can go below it.
+
+\subsection{Index-cost table}\label{sec:3.1}
+
+The bounds of Section 3.2 charge a new level one index word, $s_1$, and a level that stays non-empty none. A deployed book pays more, by its index structure. The worst-case footprint of the index alone, per level inserted or deleted:
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\renewcommand{\thetable}{3.1}
+\caption{The index cost per level inserted or deleted, T = $2^{24}$ ticks (a 24-bit tick, as in Clober's v2 \cite{c11}).}
+\label{tab:3.1}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{4.8cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Index structure} & \textbf{Words touched per level inserted or deleted} & \textbf{Cost term} \\
+\midrule
+Sorted linked list & d cold reads to find the position, 2 writes & r·d + 2$s_1$ (d the levels passed) \\
+Binary heap or balanced tree & up to ⌈$\log_2$ L⌉ & at most $s_1$·⌈$\log_2$ L⌉ \\
+Bitmap tree, 256-bit words over T ticks & up to ⌈$\log_{256}$ T⌉ = 3 & at most 3$s_1$ = 15,000 \\
+Fenwick or segment tree over T ticks & up to ⌈$\log_2$ T⌉ = 24 & at most 24$s_1$ = 120,000 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+The index cost Φ(L) depends on the book's own size and is paid by whoever places, cancels or fills at the edge of a level. Clober's on-chain book keeps a tick bitmap and a segmented segment tree over its levels \cite{c10,c11}. OLO has no index: the sorted view is a function of the event log, and the taker pays instead in calldata, at most 128 gas for a single-order entry and 156 for an order in a slot group (Section 2.2), against $s_1$ = 5,000 for each index word an on-chain book rewrites and r = 2,100 for each it reads.
+
+\textbf{State.} A level book with n orders on L levels holds at least n + L + ⌈L/256⌉ words with a bitmap index, each written once at $s_0$. OloBook holds one word per single order and two per batch slot of up to four orders: a ladder of n orders on n distinct levels in full slots occupies n/2 words, against 2n + ⌈n/256⌉.
+
+\subsection{Derivation of the bounds used in the whitepaper}\label{sec:3.2}
+
+Three counts hold for every level book. A placement writes the order word, the level word and the maker's account word, and a new level rewrites at least one index word. A cancellation rewrites the order word, the level word and the account word, and two more when it unlinks the order from a doubly linked queue (its neighbours' pointers). A take over ℓ levels rewrites at least one word per level, even if it settles the orders lazily. The bounds the paper uses follow, with m the orders of a ladder (four, a full slot, in the paper) and ℓ the levels of a take:
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\renewcommand{\thetable}{3.2}
+\caption{The least cost of a level book for each operation of Table 2.}
+\label{tab:3.2}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{4.6cm}>{\raggedleft\arraybackslash}p{2.2cm}}
+\toprule
+\textbf{Operation} & \textbf{Words at least} & \textbf{$G^{\ast}$} & \textbf{Value (gas)} \\
+\midrule
+Place, existing level, order word empty & order $s_0$; level, account $s_1$ & $G_{\mathrm{int}}$ + $s_0$ + 2$s_1$ & 53,100 \\
+Place, existing level, order word recycled & order, level, account $s_1$ & $G_{\mathrm{int}}$ + 3$s_1$ & 36,000 \\
+Place, new level, order word empty & order, level $s_0$; index, account $s_1$ & $G_{\mathrm{int}}$ + 2$s_0$ + 2$s_1$ & 75,200 \\
+Place, new level, order word recycled & level $s_0$; order, index, account $s_1$ & $G_{\mathrm{int}}$ + $s_0$ + 3$s_1$ & 58,100 \\
+Cancel, tombstone left in the queue & order, level, account $s_1$ & $G_{\mathrm{int}}$ + 3$s_1$ & 36,000 \\
+Cancel, unlinked from a doubly linked queue & and two neighbours $s_1$ & $G_{\mathrm{int}}$ + 5$s_1$ & 46,000 \\
+Move an order to a new level (receipt) & new level $s_0$; order, old level, index $s_1$ & 4/5 ($G_{\mathrm{int}}$ + $s_0$ + 3$s_1$) & 46,480 \\
+Move an order to an existing level (receipt) & order, old level, new level $s_1$ & 4/5 ($G_{\mathrm{int}}$ + 3$s_1$) & 28,800 \\
+Post m orders on m existing levels, recycled words & m orders, m levels, account $s_1$ & $G_{\mathrm{int}}$ + (2m + 1)$s_1$ & m = 4: 66,000 \\
+Post m orders on m new levels, empty words & m orders, m levels $s_0$; m index words, account $s_1$ & $G_{\mathrm{int}}$ + m(2$s_0$ + $s_1$) + $s_1$ & m = 4: 222,800 \\
+Replace an m-order ladder, each order up one tick (receipt) & m orders, m + 1 levels (one new), an index word & 4/5 ($G_{\mathrm{int}}$ + (2m + 2)$s_1$ + ($s_0$ − $s_1$)) & m = 4: 70,480 \\
+Cancel or settle m orders (receipt) & m orders, m levels, account $s_1$ & 4/5 ($G_{\mathrm{int}}$ + (2m + 1)$s_1$) & m = 4: 52,800 \\
+Take over ℓ levels & one word per level $s_1$ & $G_{\mathrm{int}}$ + ℓ$s_1$ & ℓ = 20: 121,000 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+The four-order bound is the paper's 222,800, and four single placements at new levels cost 4 × 75,200 = 300,800, of which it is 0.74: a level book's cost per order barely falls with the number of orders, since each order still needs its own order word and level word (the R6 gap of the paper's Section 2.3). The replace bound is the paper's 70,480: shifting a ladder of m orders one tick rewrites its m order words and m + 1 level words, the new top level written from empty, and at least one index word for the level created and the level emptied; the maker's account need not change, since the orders keep their sizes. The sum is scaled by 4/5 for the capped refund.
+
+\textbf{Assumption of the four-order bound.} The bound charges an index word for each new level: it assumes the four levels' index entries fall in separate index words, as the whitepaper states in its Section 5.3. Four new levels on adjacent ticks can share one bitmap word, and a book that placed them so would pay one index write and three warm ones, 207,800 for m = 4 (to within 300 gas of warm writes); against that, OloBook's post of four costs 0.40 rather than 0.37, and the bound is 0.69 of four single placements rather than 0.74.
+
+\section{Measurements}\label{sec:4}
+
+The measurements set OloBook against each bound of Table 3.2, on one market and one build.
+
+\subsection{Test market and build}\label{sec:4.1}
+
+\textbf{Build.} OloBook at commit 8ae05c4 (the final commit of the Sherlock audit, 7 December 2026) of the OLO contracts repository, \url{https://github.com/limitorder-org/v1-core}, built from src alone with Foundry 1.8.5 and solc 0.8.38 via IR, evm\_version cancun and 20,000 optimizer runs (the hirun profile) for the book and its extension; OloBook is 24,140 bytes of runtime code and OloBookExt 23,231.
+
+\textbf{Market.} The test market prices on the shared six-figure grid with makers on every tick, a minimum order value of one quote wei, a taker fee of 50 ppm and a maker share of 100\%. Batch-slot orders are of 5 lots each. Balances settle on the callers' accounts in the book unless a row says it settles by wallet.
+
+\textbf{Runs.} \texttt{forge test -\allowbreak{}-\allowbreak{}isolate}: each call is its own transaction, the 21,000 intrinsic gas included, and every call carries the 32-byte market word, whose calldata the figures include. Single operations and takes are reported as frame gas, ladders and modifications as receipt gas with the capped refund deducted. Rows that send several calls in one transaction use an EIP-7702 account \cite{c9} and run under evm\_version prague (Section 7). The figures were measured with forge 1.8.5 (51a52c5) on 7 December 2026.
+
+\subsection{The fourteen-row table}\label{sec:4.2}
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\renewcommand{\thetable}{2}
+\caption{OloBook at 8ae05c4 against the least cost of a level book.}
+\label{tab:2}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.5cm}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{2.2cm}>{\raggedleft\arraybackslash}p{2.0cm}>{\raggedleft\arraybackslash}p{2.2cm}}
+\toprule
+\textbf{\#} & \textbf{Action} & \textbf{$G^{\ast}$ (Table 3.2)} & \textbf{OloBook} & \textbf{OloBook / $G^{\ast}$} \\
+\midrule
+1 & Place, existing level, order word empty & 53,100 & 54,140 & 1.02 \\
+2 & Place, existing level, order word recycled & 36,000 & 37,040 & 1.03 \\
+3 & Place, new level, order word empty & 75,200 & 54,140 & 0.72 \\
+4 & Place, new level, order word recycled & 58,100 & 37,040 & 0.64 \\
+5 & Cancel, tombstone left in the queue & 36,000 & 34,301 & 0.95 \\
+6 & Cancel, unlinked from a doubly linked queue & 46,000 & 34,301 & 0.75 \\
+7 & Move an order to a new level (receipt) & 46,480 & 32,385 & 0.70 \\
+8 & Move an order to an existing level (receipt) & 28,800 & 32,385 & 1.12 \\
+9 & Post 4 orders on 4 existing levels, used slot & 66,000 & 45,268 & 0.69 \\
+10 & Post 4 orders on 4 new levels, never-written slot & 222,800 & 82,268 & \textbf{0.37} \\
+11 & Replace a slot of 4, each order up one tick (receipt) & 70,480 & 41,699 & \textbf{0.59} \\
+12 & Cancel a slot of 4 (receipt) & 52,800 & 40,161 & \textbf{0.76} \\
+13 & Take 20 orders on 20 levels, single orders & 121,000 & 160,319 & 1.32 \\
+14 & Take 20 orders on 20 levels, five slots & 121,000 & 91,111 & \textbf{0.75} \\
+\bottomrule
+\end{tabularx}
+\par\smallskip{\raggedright\footnotesize OloBook's placement writes the same position word whether or not the level is new, so rows 1 and 3, and 2 and 4, share a measurement. A move rewrites the same order word whatever the level, so rows 7 and 8 share one too. Row 10's bound assumes the four new levels' index entries fall in separate index words (Section 3.2). Row 14's bench row puts its five slots on the same four ticks (Section 6).\par}
+\end{table*}
+
+The table has four readings; the paper's table carries the first three. First, a single placement or cancellation at an existing level is at parity with the bound, 0.95 to 1.03: a level book cannot be cheaper than one order word and one account word, and OloBook writes exactly those, plus the cold read of the market's current version, which puts a placement 2 to 3\% above the bound. No saving is claimed there, and over a lifecycle of one placement and one cancellation the ratio is 0.99 with an empty order word (88,441 against 89,100) and with a recycled one (71,341 against 72,000). Second, wherever a level or index word would have to be created, OloBook costs 0.64 to 0.72 of the bound. Third, a slot replaces four order words and up to five level words by its two words, which brings a slot's post, replace and cancel to 0.37 to 0.76 of the bound and a take of 20 orders in five slots to 0.75.
+
+Fourth, two rows are above 1, and neither is in the paper's table. A move to an existing level costs 1.12 of its bound (row 8), but only of the bound scaled by 4/5: a move between two levels that both stay non-empty clears no word, so a level book earns no refund on it, and against the unscaled 36,000 the move is 0.90. OloBook's move earns no refund either: its frame and receipt gas are both 32,385. A move to a new level costs 0.70 (row 7). A take of single orders, one a level, costs 1.32 of its bound (row 13): each order named rewrites its position word, $s_1$, where a level book rewrites one word a level, and pays its calldata, execution and log on top (Section 6). The same 20 orders in five slots cost 0.75 (row 14).
+
+Two further measurements bear on the paper's stale-quote argument (its Section 4.1). A post of four into a used slot costs 11,317 gas an order, 0.31 of a single placement into a reused position, and into a never-written slot 20,567 an order, 0.38 of a placement into a never-written one. A maker quoting two bids and two asks requotes them in one slot and one call for 48,202 gas, against 83,647 for a slot a side and a call each: 0.58 of it, and no moment at which one side is new and the other stale.
+
+\section{Batch fits}\label{sec:5}
+
+A batch operation on m orders costs a fixed part and a part per order, so the cost per order falls with m:
+
+\begin{equation}
+T(m) = g + \beta m, \qquad A(m) = \frac{T(m)}{m} = \frac{g}{m} + \beta \tag{5.1}
+\end{equation}
+
+Within a slot m runs from 1 to 4; a ladder of more orders takes ⌈m/4⌉ slots, sent as a call a slot or as one transaction of several calls. A slot meets the paper's R6, m orders for less than m times one, as soon as A(m) falls below $G_1$, the cost of one order placed alone: 37,040 gas into a reused position and 54,140 into a never-written one (Table 2):
+
+\begin{equation}
+m^{\dagger} = \frac{g}{G_1 - \beta} \tag{5.2}
+\end{equation}
+
+\textbf{Within a slot.} Each line is fitted to m = 1, 2 and 3 and checked on m = 4, out of sample; every point is measured at 8ae05c4.
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\renewcommand{\thetable}{4}
+\caption{Batch fits within a slot (gas).}
+\label{tab:4}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{1.25cm}>{\raggedleft\arraybackslash}p{1.25cm}>{\raggedleft\arraybackslash}p{1.25cm}>{\raggedleft\arraybackslash}p{1.25cm}>{\raggedleft\arraybackslash}p{1.25cm}>{\raggedleft\arraybackslash}p{1.25cm}>{\raggedleft\arraybackslash}p{2.1cm}}
+\toprule
+\textbf{Slot operation} & \textbf{m = 1} & \textbf{m = 2} & \textbf{m = 3} & \textbf{m = 4} & \textbf{g} & \textbf{β} & \textbf{Out-of-sample error} \\
+\midrule
+Post into a never-written slot & 78,929 & 80,033 & 81,152 & 82,268 & 77,815 & 1,111.5 & +7 (0.01\%) \\
+Post into a used slot & 41,929 & 43,033 & 44,152 & 45,268 & 40,815 & 1,111.5 & +7 (0.02\%) \\
+Replace, asks up one tick (receipt) & 37,013 & 38,566 & 40,134 & 41,699 & 35,450 & 1,560.5 & +7 (0.02\%) \\
+Replace, bids down one tick (receipt) & 42,936 & 45,059 & 47,197 & 49,332 & 40,803 & 2,130.5 & +7 (0.01\%) \\
+Modify every order, up one tick (receipt) & 36,969 & 38,610 & 40,263 & 41,916 & 35,320 & 1,647 & +8 (0.02\%) \\
+Cancel every order (receipt) & 38,814 & 39,263 & 39,712 & 40,161 & 38,365 & 449 & 0 \\
+Claim, every order filled & 39,670 & 40,718 & 41,766 & 42,814 & 38,622 & 1,048 & 0 \\
+\bottomrule
+\end{tabularx}
+\par\smallskip{\raggedright\footnotesize Bench rows mv\_batch1\_… to mv\_batch4\_… (post\_fresh, post\_reused, replace\_up1, bids\_replace\_down1, modify\_all\_up1, cancel\_all, claim\_filled). The error is the measured m = 4 point less the line's value there. By (5.2), $m^{\dagger}$ is 1.47 for a never-written slot and 1.14 for a used one: a slot costs less than its orders placed one by one from its second order, though a slot of one costs more than a single placement (78,929 against 54,140; 41,929 against 37,040). Against the bare word, $s_0$ or $s_1$, $m^{\dagger}$ is 3.71 and 10.5.\par}
+\end{table*}
+
+Two single-order changes are measured at 8ae05c4: a modify of one order of four costs 37,041 gas and a cancel of one of four 38,886, against 41,916 and 40,161 for all four, so a change to one order of a slot costs nearly the whole slot's fixed part, and leaves the other three untouched.
+
+\textbf{Across slots.} Sent as one EIP-7702 transaction \cite{c9}, a replace of every slot of a two-sided ladder costs 74,929 gas for two slots (4 + 4 orders) and 162,875 for six (12 + 12): a line of 30,956 gas fixed and 21,986.5 a slot, 5,497 an order. A third point checks it out of sample: 24 + 24 orders, twelve slots, cost 294,824 gas against 294,794 on the line, 30 gas off. A slot sent as its own call pays the intrinsic 21,000 again, which is most of the difference between 48,202 for a 2 + 2 requote in one slot and 83,647 for two slots in two calls.
+
+\textbf{Against a ladder of single orders.} A maker can also send a ladder of single orders as one multicall. Fitted to ladders of 10, 20 and 40 orders, posting into reused positions costs 35,578 gas plus 7,638 an order, and moving every ask up one tick 29,860 plus 7,353 an order (receipt). Slots win on a replace sent in one transaction, 5,497 an order against 7,353; sent as a call a slot, a post into used slots, 11,317 an order, is dearer than such a ladder from about ten orders.
+
+\section{Take cost lines}\label{sec:6}
+
+A take pays a fixed part, the intrinsic gas, the call, the market's words, the transfers and the event, and a part per order it names. Fitted to the measured points, the single-order path and the slot path are lines:
+
+\begin{equation}
+T_p(n) = a_p + b_p\, n, \qquad T_s(N, B) = a_s + b_s N + c\,(B - 1) \tag{6.1}
+\end{equation}
+
+for n single orders, or N orders in B slots. Every point of Table 5 is measured at 8ae05c4, each order of 5 lots. The single orders rest one a tick, and the slots of each row all on the same four ticks: OloBook keeps no level word, so a take reads and writes the same words however many levels its orders span, and the paper sets the take of 20 orders in five slots against the bound for 20 levels (\cite{c1}, Section 4.2).
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\renewcommand{\thetable}{5}
+\caption{Take cost lines (frame gas).}
+\label{tab:5}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.4cm}}
+\toprule
+\textbf{Path} & \textbf{Cost line (gas)} & \textbf{Measured points} & \textbf{Largest deviation} \\
+\midrule
+Single orders, n orders of anyone & $T_p(n)$ = 39,869 + 6,022.5 n & n = 1, 3, 5, 10, 20, 40, 80, 100: 45,979; 57,821; 70,042; 100,010; 160,319; 280,859; 521,618; 642,136 (take\_internal\_buy\_N…) & 115 (n = 3), 0.2\% \\
+One slot, N ≤ 4 orders & 46,229 + 978 N & N = 1 to 4: 47,158; 48,246; 49,187; 50,105 (take\_batches\_N…\_one\_batch) & 61 (N = 2), 0.13\% \\
+B slots, N orders in all & $T_s(N, B)$ = 46,545 + 873 N + 6,753 (B − 1) & N / B = 5 / 5, 8 / 2, 20 / 5, 24 / 6, 40 / 10, 96 / 24: 77,980; 60,458; 91,111; 101,197; 142,228; 285,693 (take\_batches\_N…\_from\_…), fitted with the four one-slot points & 260 (N = 1, B = 1), 0.55\%; 174 (N = 8, B = 2), 0.29\% \\
+\bottomrule
+\end{tabularx}
+\par\smallskip{\raggedright\footnotesize Least-squares lines; the deviation is the largest gap between a measured point and its line, in gas.\par}
+\end{table*}
+
+\textbf{What follows from the lines.} The marginal single order costs $b_p$: one rewritten position word, $s_1$, and its share of calldata, execution and the log. The marginal order in a slot costs $b_s$, a fraction of that, since the slot's main word is read and written once for all its orders, and a further slot costs c. The slot path wins once it takes, on average, more than
+
+\begin{equation}
+\frac{N}{B} > \frac{c}{b_p - b_s} \tag{6.2}
+\end{equation}
+
+orders a slot (for many slots; for one slot the fixed parts $a_s$ and $a_p$ enter too). Against a level book, k orders a level over ℓ levels give
+
+\begin{equation}
+\frac{T_p(k\ell)}{G^{\ast}_{\mathrm{take}}(\ell)} = \frac{a_p + b_p\, k\ell}{G_{\mathrm{int}} + \ell\, s_1} \;\longrightarrow\; \frac{b_p}{s_1}\, k \quad (\ell \to \infty) \tag{6.3}
+\end{equation}
+
+so single orders lose to a level-aggregating book where many small orders share a price, and slots narrow the gap without closing it where several orders share a level. With the lines of Table 5, $b_p$ = 6,022.5 gas is 1.20 $s_1$: single orders tend to 1.20k of the bound with k orders a level, and are already 1.32 at one order a level over 20 levels (Table 2, row 13). Full slots tend likewise to ($b_s$ + c/4)/$s_1$ · k = 0.51k: below the bound at one order a level (0.75 over 20 levels, row 14), near parity at two. By (6.2) the slot path wins from c/($b_p$ − $b_s$) = 1.31 orders a slot, that is from two; a single slot likewise beats single orders from its second order (one order costs 47,158 in a slot and 45,979 alone). From the lines, 60 orders on 20 levels, three a level, cost 401,220 gas as single orders, 3.32 of the bound of 121,000, and 193,484 in 15 full slots, 1.60 of it.
+
+\textbf{Limits.} Under the cap of $2^{24}$ gas \cite{c8} a take of single orders names at most ⌊($2^{24}$ − $a_p$)/$b_p$⌋ orders, and a take of full slots about ($2^{24}$ − $a_s$)/($b_s$ + c/4). The lines give 2,779 and 6,531. Calldata binds by size: a single-order entry spends 8 bytes and a full slot 39, 9.75 an order, so a transaction of S bytes holds about S/8 single orders or S/9.75 orders in slots. S is 131,072 bytes (128 KiB) in go-ethereum's transaction pool \cite{c12}, room for about 16,000 single-order entries or 13,400 orders in slots, so the gas cap binds first: 2,779 single-order entries take 22,232 bytes and 6,531 orders in full slots about 63,700. The floor of EIP-7623 \cite{c7} does not bind: a full slot's 39 bytes are at most 156 tokens, 1,560 gas of floor, far below what the slot's fills cost to execute.
+
+\textbf{A slot pulled before the take.} A taker that names a slot whose maker has moved every order past the list pays for the slot and gets no fill; it costs gas, not money (\cite{c1}, Proposition 2). Measured at 8ae05c4, a take naming one full slot whose four orders the maker has moved past the named ticks fills nothing and costs 29,466 gas, against 23,485 for a take with an empty list: 5,981 gas for the pulled slot, 432 of them the calldata of its 42-byte list.
+
+\section{Reproduction}\label{sec:7}
+
+Build, measure and test at commit 8ae05c4 (\cite{c1}, Appendix B):
+
+\begin{lstlisting}
+FOUNDRY_PROFILE=hirun forge build src
+\end{lstlisting}
+
+\begin{lstlisting}
+forge test --isolate --match-contract GasBench -vv > gasbench.log && python3 docs/whitepaper/check_companion.py gasbench.log
+\end{lstlisting}
+
+\begin{lstlisting}
+FOUNDRY_PROFILE=sentinel forge build sentinel && forge test
+\end{lstlisting}
+
+The bench contracts are in \path{test/}: \path{GasBenchOlo.t.sol} (single operations, slots of one to four orders, ladders and takes), \path{GasBenchTwoSided.t.sol} and \path{GasBenchTwoSidedMixed.t.sol} (two-sided requotes), \path{GasBench7702.t.sol} (several calls in one EIP-7702 transaction; run with \path{EIP7702=true} and \texttt{-\allowbreak{}-\allowbreak{}evm-\allowbreak{}version prague}), \path{GasBenchPrecise.t.sol}, \path{GasBenchQuote.t.sol} and \path{GasBenchFlash.t.sol}. Rows prefixed mv\_ are receipt gas. The re-run of Section 2.1 adds \texttt{-\allowbreak{}-\allowbreak{}evm-\allowbreak{}version osaka}.
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\renewcommand{\thetable}{6}
+\caption{Where each measured figure comes from.}
+\label{tab:6}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Figure} & \textbf{Value} & \textbf{Bench row} \\
+\midrule
+Place into a reused position & 37,040 & place\_other\_dead\_position (place\_reused\_slot and place\_warm\_position: 37,040 too) \\
+Place into a never-written position & 54,140 & place\_new\_level \\
+Cancel & 34,301 & cancel\_tail \\
+Move one order one tick (receipt) & 32,385 & mv\_move\_mid \\
+Post four, never-written slot & 82,268 & mv\_batch4\_post\_fresh \\
+Post four, used slot & 45,268 & batch\_post4\_used\_slot \\
+Replace four, up one tick (receipt) & 41,699 & mv\_batch4\_replace\_up1 \\
+Modify all four, up one tick (receipt) & 41,916 & mv\_batch4\_modify\_all\_up1 \\
+Cancel all four (receipt) & 40,161 & mv\_batch4\_cancel\_all \\
+Claim four & 42,814 & mv\_batch4\_claim\_filled \\
+Take 20 orders in five slots & 91,111 & take\_batches\_N20\_from\_5 \\
+Take 20 orders on 20 levels, single orders & 160,319 & take\_internal\_buy\_N20 \\
+Requote 2 + 2, one slot / two slots in two calls & 48,202 / 83,647 & ts\_2p2\_mixed / ts\_2p2\_calls \\
+Replace 4 + 4 / 12 + 12 / 24 + 24 in one EIP-7702 transaction & 74,929 / 162,875 / 294,824 & batch\_requote\_two\_sided\_8\_7702 / \_24\_7702 / \_48\_7702 \\
+Slot fits, m = 1 to 4 & Table 4 & mv\_batch1\_… to mv\_batch4\_… \\
+Ladders of single orders, 10, 20 and 40 orders & Section 5 & mv\_ladder10\_…, mv\_ladder20\_…, mv\_ladder40\_… \\
+Take cost lines & Table 5 & take\_internal\_buy\_N…, take\_batches\_N…\_one\_batch, take\_batches\_N…\_from\_… \\
+Pulled slot / empty list & 29,466 / 23,485 & take\_batches\_pulled\_4, take\_empty\_list \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+Every derived number in this article is recomputed from the bench output and checked against the printed value by the script \path{docs/whitepaper/check_companion.py}, beside the paper's own \path{check_figures.py}. When the bench is re-run, run both again.
