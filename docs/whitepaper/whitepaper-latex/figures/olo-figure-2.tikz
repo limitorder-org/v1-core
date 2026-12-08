@@ -1,0 +1,26 @@
+% Figure 2: an agent trading through a delegated account.
+\begin{tikzpicture}[olo]
+\def\w{4.35cm}
+\node[box=\w] (owner) at (0,0) {{\bfseries Owner}\\[1pt]holds the key and the assets\\sets permissions and limits\\withdraws, pauses, revokes};
+\node[box=\w, main] (acct) at (5.55,0) {{\bfseries Delegated account}\\[1pt]maker of record of the orders\\checks every call against\\the owner's bounds};
+\node[box=\w] (olo) at (11.1,0) {{\bfseries OLO primitive}\\[1pt]orders and their escrow\\the account's balance\\the five order operations};
+\node[box=3.2cm] (agent) at (0,-3.55) {{\bfseries Agent}\\[1pt]its own key,\\bounded by the owner};
+\node[box=3.2cm] (strat) at (7.4,-3.55) {{\bfseries Hosted strategy}\\[1pt]the rule on chain,\\owner's parameters};
+\node[box=2.6cm, ext] (keeper) at (12.85,-3.55) {{\bfseries Keeper}\\[1pt]untrusted trigger\\paid a gas tip};
+% where assets move
+\draw[asset] ($(owner.north)+(-0.6,0)$) -- ++(0,0.5) -| ($(olo.north)+(0.6,0)$);
+\node[lab, align=center, above=1pt] at ($(acct.north)+(0,0.5)$) {assets move only between the owner's wallet and the book: exact shortfall in, proceeds out};
+% who instructs whom
+\draw[arr] (owner.east) -- (owner.east -| acct.west);
+\draw[arr] (acct.east) -- (acct.east -| olo.west);
+\draw[arr] ($(agent.north)+(0.3,0)$) |- ++(0,0.85) -| ($(acct.south)+(-0.9,0)$);
+\node[lab, above] at (2.75,-2.7) {own operations};
+\coordinate (sN) at ($(strat.north)+(-0.2,0)$); \draw[arr] (sN) -- (sN |- acct.south);
+\draw[arr] (keeper.west) -- (strat.east |- keeper.west);
+\draw[arr, dash pattern=on 0.6pt off 1.8pt, line width=0.8pt] (agent.east |- strat.west) -- (strat.west);
+\node[lab, align=center, above=1pt] at ($(agent.east |- strat.west)!0.5!(strat.west)$) {or operates\\through a strategy};
+% footer
+\node[anchor=north west, align=left, font=\scriptsize, text width=15.87cm, inner sep=0pt] at (0,-5.55) {%
+  The owner alone withdraws. The agent, a strategy and a keeper can trade or trigger within their bounds and can move no asset out.\\[2pt]
+  {\color{oloquiet}Legend: solid arrows, who instructs whom; dashed line, where assets move; dotted arrow, the alternative route through a hosted strategy; dashed box, an untrusted party.}};
+\end{tikzpicture}

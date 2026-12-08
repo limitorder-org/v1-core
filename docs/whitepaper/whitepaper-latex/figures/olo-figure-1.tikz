@@ -1,0 +1,33 @@
+% Figure 1: the complete state transitions of a take transaction.
+\begin{tikzpicture}[olo]
+\node[box, main] (prim) at (0,0) {{\bfseries On chain: the OLO primitive}\\[1pt]
+  state: positions, batch slots, accounts\\ place, cancel, modify, claim, take};
+\node[box] (log) at (10.6,0) {{\bfseries On chain: the event log}\\[1pt]
+  $t = (\text{block},\ \text{tx index},\ \text{log index})$\\ a total order fixed by the chain};
+\node[box] (take) at (0,-3.35) {{\bfseries On chain: the take transaction}\\[1pt]
+  the named orders, each with its tick\\ a price bound on every entry};
+% (1) primitive -> log
+\draw[arr] (prim.east) -- (log.west |- prim.east) coordinate[pos=0.5] (m1);
+\node[stepnum] at ($(m1)+(0,0.32)$) {1};
+\node[lab, align=center, below=2pt] at (m1) {emits an event for\\every transition,\\fills included};
+% (2) log -> take
+\coordinate (lS) at ($(log.south)+(1.6,0)$);
+\draw[arr] (lS) |- (take.east) coordinate[pos=0.5] (c2);
+\node[stepnum] at ($(lS)+(0.3,-0.9)$) {2};
+\node[lab, anchor=north west] at ($(take.east)+(0.35,-0.12)$) {anyone computes the OLO Book from the log (Proposition 5)\\
+  and builds the list of orders to fill, each with the tick it saw:\\
+  a computation over the log that anyone can run};
+% (3) take -> primitive
+\coordinate (tN) at ($(take.north)+(-1.1,0)$);
+\draw[arr] (tN) -- (tN |- prim.south) coordinate[pos=0.5] (m3);
+\node[stepnum] at ($(m3)+(-0.3,0)$) {3};
+\node[lab, anchor=west] at ($(m3)+(0.15,0)$) {checks each entry against its named tick,\\
+  fills at the order's own tick or skips it (Proposition 2),\\
+  and writes the order and account records};
+% summary note
+\node[note=\dimexpr16.42cm-14pt\relax] at (0,-5.5) {%
+  Every component is on chain. The OLO Book is derived from the log by a computation anyone can run, and the taker
+  names each order together with the price it saw. The contract fills only at or inside that price (Proposition 2),
+  so a picked order keeps its price between the view and the fill, and a moved order is skipped alone;
+  the walk over the named ticks is the price-sorted walk of a classical book (Theorem 1).};
+\end{tikzpicture}

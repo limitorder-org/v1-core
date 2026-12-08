@@ -1,0 +1,21 @@
+% Shared TikZ styles for the OLO whitepaper figures.
+% The figures are \input into main.tex so that they use the paper's own fonts.
+\usetikzlibrary{arrows.meta,positioning,calc}
+\definecolor{oloaccent}{HTML}{1F5FAF}
+\definecolor{oloedge}{HTML}{7A7A7A}
+\definecolor{oloquiet}{HTML}{4D4D4D}
+\definecolor{olotint}{HTML}{F2F4F7}
+\tikzset{
+  olo/.style={font=\footnotesize, line cap=round, line join=round},
+  box/.style={draw=oloedge, line width=0.5pt, rounded corners=3pt, align=left,
+              inner xsep=6pt, inner ysep=5pt, anchor=north west, text width=#1},
+  box/.default=5.4cm,
+  main/.style={draw=oloaccent, line width=1pt, fill=oloaccent!7},
+  ext/.style={dashed},
+  arr/.style={-{Stealth[length=4.5pt,width=3.6pt]}, draw=oloedge, line width=0.6pt},
+  asset/.style={{Stealth[length=4.5pt,width=3.6pt]}-{Stealth[length=4.5pt,width=3.6pt]}, draw=oloaccent, line width=0.6pt, dash pattern=on 3pt off 2pt},
+  lab/.style={font=\scriptsize, text=oloquiet, align=left, inner sep=1.5pt},
+  stepnum/.style={circle, draw=oloaccent, fill=white, text=oloaccent, font=\scriptsize\bfseries, inner sep=0.6pt, minimum size=11pt},
+  note/.style={draw=oloedge!60, fill=olotint, line width=0.4pt, rounded corners=3pt, align=justify,
+               inner xsep=7pt, inner ysep=5pt, anchor=north west, font=\scriptsize, text width=#1},
+}

@@ -1,0 +1,132 @@
+\section{Proofs}\label{app:A}
+
+The proofs assume that a transient-storage lock excludes reentrancy
+through token transfers \cite{r21} and that tokens deliver the amounts
+transferred; fee-on-transfer tokens are refused and rebasing tokens are
+unsupported. The price \(p(\tau)\) of a tick is strictly increasing in
+\(\tau\), which is all the proofs use of the grid. Propositions 1 and 2
+and Theorem 1 are stated in Section~\ref{sec:3.3}; Propositions 3 to 5
+are stated here.
+
+\textbf{Market versions.} The taker fee and the maker's share of a
+market are fixed per version. A later change of the fee or of the
+maker's share opens a new version of the market and alters no order,
+fill or balance: an order keeps the version it was placed in, and a take
+names the version whose orders it fills, so the fee a take pays is the
+fee its taker saw (Sections~\ref{sec:3.4} and \ref{sec:3.5}).
+
+\textbf{The owner.} One privileged owner, held by the OLO protocol and to pass later to a DAO, sets the fee floors of new listings (global and per pair), the maker share (global, per pair and per market), a market's fee, the listing fee, the fee recipient and the listers allowed to list proprietary markets. It moves no escrow, order or balance, and no open listing, placement, cancellation, modification, take or claim waits on it (R2). The contract moves a fee or a fee floor by at most 1\% of the quote a call. In production the owner is OloSentinel: an admin (a multisig) schedules each change, published in full a delay ahead (1 to 30 days, one day by default), a guardian (another multisig) can cancel it, and each setting has one change pending at a time, so a fee moves at most 1\% a delay. A change of a market's fee or maker share takes effect as a new market version, so it reaches no take already sent (Section~\ref{sec:3.5}).
+
+\phantomsection\label{app:A.1}\textbf{A.1 Proposition 1 (optimality).}
+For a buy of an amount \(q\) against asks with open amounts \(a_i\) and
+ticks \(\tau_i\),
+\[C^{\ast}(q) = \min\Bigl\{\sum x_i\, p(\tau_i) : 0 \le x_i \le a_i,\ \sum x_i = q\Bigr\}.\]
+\emph{Proof.} Take any feasible vector with \(x_j > 0\) and
+\(x_i < a_i\) for some pair with \(\tau_j > \tau_i\). Moving
+\(\varepsilon\) units from \(j\) to \(i\) keeps the vector feasible and
+lowers the cost by \(\varepsilon\,(p(\tau_j) - p(\tau_i)) > 0\), so no
+such pair exists at an optimum; an optimum therefore fills lower ticks
+first, which is the walk. Equal ticks cost the same, and the canonical
+list breaks the tie by log position.
+
+\phantomsection\label{app:A.2}\textbf{A.2 Proposition 2 (price safety).}
+For every take and every executed fill \(i\) of a buyer,
+\(\tau_{o,i} \le \tau_{e,i}\), the tick the taker named, so the quote
+paid is at most \(\lceil \sum n_i\, p(\tau_{e,i}) \rceil\) plus the fee,
+whatever the list. \emph{Proof.} By the fill rule an entry fills only if
+\(\tau_o \le \tau_e\), and then at \(\tau_o\); the seller's side mirrors
+the inequality. An order in a batch slot is named with the tick the
+taker saw for it and checked by the same rule, so an order the maker has
+repriced worse is skipped alone, with the same effect. A list that is
+stale changes which entries are skipped and so costs only gas.
+
+\phantomsection\label{app:A.3}\textbf{A.3 Proposition 3 (solvency).} For
+each token, the contract's balance is at least the sum of account
+balances, open escrow, filled but unsettled proceeds and fees, the
+protocol pot, and the rounding the book keeps, which belongs to no
+account; tokens sent to the book outside a deposit stay in it and belong
+to no account. \emph{Proof sketch,} by induction over calls. A deposit
+or withdrawal changes the balance and one account by the same amount. A
+place moves escrow from an account to open escrow; a cancel moves it
+back. A take moves the taker's payment, rounded up, into unsettled
+proceeds and fees, and the sold base out of open escrow. A claim or
+settlement moves the proceeds and the maker's rebate \(R_j\) to the
+maker's account and \(f_j - R_j\) to the pot; each floor leaves its
+remainder with the book. A change of a market's fee or share opens a new
+version and alters no order, fill or balance: every fill pays the fee
+and splits it at the share of the version its order rests in. A flash
+credit adds an amount to its caller's account for the span of one
+callback and takes it back before the call returns, so between calls the
+inequality is unchanged; inside the callback it holds with the
+outstanding credit counted beside the balance. Modify, like a batch
+slot's replace or modify, moves only the difference between the old
+escrow and the new. Each case preserves the inequality, and the rounding
+term only grows. A mechanized proof is future work.
+
+\phantomsection\label{app:A.4}\textbf{A.4 Proposition 4 (ownership).} No
+call cancels, modifies or claims an order of another owner, debits an
+account of another owner, or changes another owner's order except by
+filling it at its own tick. \emph{Proof.} Every cancel, modify or claim
+of a position compares the stored 160-bit owner with the caller, and a
+take writes a position only through the fill rule; a batch slot is keyed
+by its maker, and only the maker's calls write it; an account key
+contains its owner, and debits apply to the caller's own accounts only.
+
+\phantomsection\label{app:A.5}\textbf{A.5 Proposition 5
+(reconstructibility).} The event log determines the live orders, their
+remaining sizes and their owners; balances are read from the contract.
+\emph{Proof sketch,} by induction over the log: every state-changing
+entry point emits an event that carries the data needed to apply the
+same transition to the book view, and reconstruction processes events in
+the order (block, transaction index, log index).
+
+\phantomsection\label{app:A.6}\textbf{A.6 Theorem 1 (equivalence under
+the canonical list).} Suppose (a) every taker submits the canonical list
+for the view of the previous block, ordered by price and then by log
+position, and (b) no placement, cancel, modify or competing take
+changes, between the view and inclusion, the orders that the walk of the
+take's size would touch. Then each take executes exactly the walk of
+Proposition 1, and the sequence of fills equals that of a classical
+price-time matching engine fed the same stream of place, cancel and take
+messages. \emph{Proof sketch,} by induction on the event stream. Under
+(a) the list is a prefix of the sorted view; under (b) the fill rule
+holds with equality for every entry, so nothing is skipped; orders are
+therefore consumed in prefix order, which is what a classical engine
+does with the same messages. When (b) fails, entries are skipped or
+filled in part, and by Proposition 2 the taker loses only gas; when (a)
+fails, the taker pays, by Proposition 1, for every tick its list skips.
+Orders posted together in a batch slot share the log position of the
+post and are ordered by their index, which is consistent with (a).
+
+\section{Reproducibility}\label{app:B}
+
+All gas figures are for OloBook at commit 8ae05c4 (the final commit of the Sherlock audit \cite{r37}, 7 December 2026) of the OLO contracts repository, \url{https://github.com/limitorder-org/v1-core}, built with Foundry 1.8.5 and solc 0.8.38 (via IR), evm\_version cancun and 20,000 optimizer runs for the book and its extension; OloBook is 24,140 bytes of runtime code, 436 under the EIP-170 limit, and OloBookExt 23,231. The test market prices on the
+shared six-figure grid with its makers on every tick, a minimum order
+value of one quote wei, a taker fee of 50 ppm and a maker share of
+100\%. The bench puts the five slots of the take of 20 orders on the same four ticks; OloBook keeps no level word, so a take reads and writes the same words however many levels its orders span, and Sections~\ref{sec:4.2} and \ref{sec:5.3} set it against the bound for 20 levels. Each call is a separate transaction with the 21,000 intrinsic gas
+included; single operations and takes are reported as frame gas, ladders
+and modifications as receipt gas with the capped refund deducted. The
+contracts are source-available under the Business Source License 1.1,
+their interfaces under MIT. The delegated account (Broker) and the flip strategy of Section~\ref{sec:6} are periphery contracts in their own repository, not yet public, compiled at 120 optimizer runs against the OLO contract code of 8ae05c4. At periphery main d0290d2 (2026-12-03) their suites pass, 169 tests of the account and 67 of the strategy, and in the periphery's isolated bench a delegate's placement from the account's book balance costs 63,453 gas against 54,398 for a placement sent directly; both rows are from that bench's own fixture, not the GasBench of Sections~\ref{sec:4.3} and \ref{sec:5.3}, which is why
+its direct placement reads 54,398 rather than 54,140, and the two
+benches should be compared only within themselves.
+
+\begin{lstlisting}
+FOUNDRY_PROFILE=hirun forge build src
+\end{lstlisting}
+
+\begin{lstlisting}
+forge test --isolate --match-contract GasBench -vv > gasbench.log && python3 docs/whitepaper/check_figures.py gasbench.log
+\end{lstlisting}
+
+\begin{lstlisting}
+FOUNDRY_PROFILE=sentinel forge build sentinel && forge test
+\end{lstlisting}
+
+Every derived number in
+Sections~\ref{sec:2}, \ref{sec:4} and \ref{sec:5} (the worked trade, the
+bounds and the ratios) is recomputed from the measured inputs and checked against the printed value by the script \path{docs/whitepaper/check_figures.py} in the same repository, which reads the output of the gas benches (51 checks, all passing at 8ae05c4).
+The companion article \cite{r36} carries the cost model, the full
+fourteen-row table, the batch fits, the take cost lines and the
+index-cost table from which the bounds in Section~\ref{sec:5.3} are
+drawn.

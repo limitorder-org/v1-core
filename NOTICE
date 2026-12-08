@@ -4,6 +4,12 @@ Copyright (c) 2026 Limitorder Technology Pte. Ltd.
 Licensed under the Business Source License 1.1: see LICENSE. The interfaces, src/interfaces/,
 are licensed under the MIT License instead: see LICENSE-MIT.
 
+The papers in docs/whitepaper/ (the whitepaper and its companion article) and their LaTeX source are
+© 2026 Limitorder Technology Pte. Ltd., all rights reserved, and are not covered by the Business Source
+License 1.1. The scripts docs/whitepaper/check_figures.py and check_companion.py are licensed under the
+MIT License. ACM-Reference-Format.bst, in each LaTeX source folder, is ACM's bibliography style as
+shipped with acmart, which marks it public domain.
+
 Patent pending.
 
 For licensing, contact licensing@limitorder.org.

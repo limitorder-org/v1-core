@@ -1,0 +1,696 @@
+\hypertarget{sec:1}{%
+\section{Requirements for an on-chain trading primitive}\label{sec:1}}
+
+A trading primitive is the smallest contract on which a market can be
+built. We hold it to six requirements, each capturing one property;
+together they constitute the minimum that an on-chain trade execution
+should offer. They serve as the criteria for the designs surveyed in
+Section~\ref{sec:2} and for the design of Section~\ref{sec:3}.
+
+\noindent\textbf{R1 Non-custodial.} The assets behind every order sit in escrow
+in the contract, and nothing but a fill at the order's own price or the
+owner's own cancel or modify can move them.
+
+\noindent\textbf{R2 Permissionless.} Listing a market, placing, cancelling,
+modifying, taking and claiming need no permission from a privileged owner.
+
+\noindent\textbf{R3 Exact price.} The maker fixes the price and the size of every
+unit of liquidity it offers, and a fill executes at that price or
+better.
+
+\noindent\textbf{R4 Price safety.} The contract bounds the price of every
+execution by an input the taker supplied, unit by unit: a named tick for
+every order, whether it rests alone or in a batch slot.
+
+\noindent\textbf{R5 Verifiable.} Every order, cancel and fill is recorded in a
+public log whose order the chain fixes, and the state of the book can be
+rebuilt from that log by anyone, so that ranking, rejection and routing
+cannot be hidden from outside.
+
+\noindent\textbf{R6 Sublinear cost.} Placing, cancelling, or modifying \(m\)
+orders costs less than \(m\) times the cost of one, so a maker who
+quotes many prices pays less per order. Liquidity is supplied by the
+participants who place the most orders, and a primitive whose cost grows
+linearly or faster with their number discourages the liquidity it
+depends on.
+
+\hypertarget{sec:2}{%
+\section{Related designs}\label{sec:2}}
+
+Every venue answers three questions: where the book resides, who
+matches, and who holds the assets. The answers sort existing designs
+into three families, surveyed briefly here and assessed against the six
+requirements in Table~\ref{tab:1} (Section~\ref{sec:2.4}). None
+satisfies all six, and the gaps are structural rather than failings of
+any particular venue.
+
+\hypertarget{sec:2.1}{%
+\subsection{Automated market makers}\label{sec:2.1}}
+
+A constant-product pool holds reserves of both assets and keeps their
+product fixed, so it quotes a price from a formula and fills any size at
+once, without a counterparty \cite{r4,r8,r9}, which made pools the first
+liquid venues on chain and remains the source of their composability
+\cite{r2,r3,r6,r7}. The price is set by the curve, and it moves with
+every unit sold, so a trade pays a premium that grows with its size and
+is bounded only as a whole, by a minimum output. Concentrated liquidity
+\cite{r5} lets a provider confine capital to a band and, on a very small
+range, imitate a limit order, with the two differences the Uniswap v3
+paper itself lists: partial execution while the price is inside the
+range, and a trade back if the price returns before withdrawal.
+Providers also bear loss-versus-rebalancing, \(\sigma^2 V/8\) per unit
+time to arbitrage \cite{r10}, 8\% of pool value a year at 80\% annual
+volatility, a rate no provider can change; an order-book maker's
+counterpart, the stale quote, falls with the refresh interval the maker
+chooses (Section~\ref{sec:4.1}). Section~\ref{sec:5.1} gives the
+formulas and a worked example.
+
+\hypertarget{sec:2.2}{%
+\subsection{Operator-run central limit order books}\label{sec:2.2}}
+
+The central limit order book is the venue of record in every mature
+market: makers rest priced orders, takers execute against them, and an
+engine ranks by price and then by time. Run by an exchange, a broker or
+a bank, it executes well because one operator holds the book, the queue
+and, at an exchange, the custody. Participants see the rules the
+operator publishes and the fills they receive; the book, the queue, the
+ranking, the rejections and the routing that produced them remain inside
+the operator; where a rule was unpublished or custody misused, the
+finding came after the fact, from a regulator or a court
+\cite{r24,r25,r26,r27,r29,r30}. The queue rewards speed \cite{r22,r28},
+and some venues process cancels ahead of incoming orders to protect
+makers, a choice some of them publish \cite{r31}. Crypto venues that
+keep the book with a sequencer or in validator memory and settle on
+chain inherit the model, with a prover \cite{r32} or a validator set
+\cite{r33} in place of the exchange. The family fails R1 wherever the
+operator holds the assets and R5 wherever the matching is neither logged
+in public nor proven.
+
+\hypertarget{sec:2.3}{%
+\subsection{On-chain order books}\label{sec:2.3}}
+
+Keeping the whole book on chain, as sorted state the contract maintains,
+meets R1 to R5 at once, and it has been built: Clober's LOBSTER
+\cite{r15,r34,r35} is the reference. The cost of that design is state: a
+sorted book stores one record per order, one per non-empty price level
+and an index over the levels, and every placement, cancellation and fill
+must keep the three consistent, so every operation pays for level and
+index writes on top of the order itself, on any chain that charges for
+state, and the cost per order barely falls with the number of orders
+quoted. Section~\ref{sec:5.3} derives the least such a book can pay and
+compares against it.
+
+\hypertarget{sec:2.4}{%
+\subsection{Assessment against the requirements}\label{sec:2.4}}
+
+Table~\ref{tab:1} assesses each family against the six requirements of
+Section~\ref{sec:1}. A ``no'' is a requirement the design cannot meet by
+construction; ``partly'' is one it meets only for some venues or some
+operations.
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\caption{Six requirements against the designs of Section~\ref{sec:2}.}
+\label{tab:1}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.35cm}*{6}{>{\raggedright\arraybackslash}X}>{\raggedright\arraybackslash}p{1.45cm}}
+\toprule
+\textbf{Design} & \textbf{R1 Non-custodial} & \textbf{R2 Permissionless} & \textbf{R3 Exact price} & \textbf{R4 Price safety} & \textbf{R5 Verifiable} & \textbf{R6 Sublinear cost} & \textbf{Assets held by} \\
+\midrule
+Constant-function AMM \cite{r4,r6,r7} & yes & yes & no: fills along a curve & no: whole trade only (minimum output) & yes & n/a: one position covers the curve & pool contract \\
+Concentrated liquidity \cite{r5} & yes & yes & partly: a range order sells at its range's geometric mean & no: whole trade only & yes & no: one position per range & pool contract \\
+Operator-run CLOB, operator custody \cite{r24,r25,r26,r27,r28,r29,r30} & no & no: accounts and listing by the operator & yes & by the operator, not the contract & no & n/a: orders held by the operator & operator \\
+Operator or validator matching, on-chain settlement \cite{r32,r33} & partly & partly: trading open, listing by operator or governance & yes & by the operator or validators & partly: proven or replicated, not a public ordered log & n/a: orders held by the operator & chain or rollup contract \\
+On-chain order book \cite{r15,r34,r35} & yes & yes & yes & yes & yes & no: 0.74 at best for four placements (Section~\ref{sec:5.3}) & book contract \\
+\midrule
+\textbf{OLO (this paper)} & yes & yes & yes & yes, every fill & yes & yes: a four-order batch slot costs 0.37 of a level book's least gas & book contract \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+
+\hypertarget{sec:3}{%
+\section{The Open Limit Order design}\label{sec:3}}
+
+Open Limit Order, OLO, is a design concept built on two principles,
+efficiency and openness: a lean contract and open matching.
+
+\textbf{Lean Contract:} The contract, the costly part of any venue,
+stores the minimum, the orders and the escrow behind them, and enforces
+the minimum, custody, settlement and a price bound on every fill; that
+is what keeps it at the least gas a limit order book can pay
+(Section~\ref{sec:5.3}). Every state transition is on chain and emits an
+event, so the whole book is public: which orders exist, in what order
+and at what best price are all computed from the ordered log.
+
+\textbf{Open Matching:} The order book anyone reconstructs from those
+events is the OLO Book, a lean computation over the log, and the taker
+picks the orders it fills. That is open matching: it is decoupled from
+the contract and open, because anyone can submit a list; fair, because
+one rule applies to every participant and is checkable in the log; and
+programmable, because the policy that builds the list lives in code
+anyone can write. Every component is on chain: the primitive, the log
+and the take. Nothing in the design depends on one specific blockchain
+runtime: it needs an ordered public log, escrow and metered state, which
+every smart-contract chain provides. The reference implementation on the
+EVM, OLO Book, supplies the numbers of
+Sections~\ref{sec:4} and \ref{sec:5.3}, and Section~\ref{sec:8} sketches
+the port to other runtimes.
+
+\hypertarget{sec:3.1}{%
+\subsection{Contract State and Operations}\label{sec:3.1}}
+
+A \textbf{market} is fixed at listing: its pair, tick spacing and
+minimum order value. Listing is permissionless: the contract checks that
+the parameters are well formed and not already listed. The taker fee is
+set at listing too.
+
+An \textbf{order} is a side, a tick and an amount of base. Every market
+prices on one grid: tick \(\tau\) names a price \(p(\tau)\) of quote per
+unit of base, six significant figures in every decade and strictly
+increasing in \(\tau\), so an order at tick \(\tau\) offers each unit of
+its amount for \(p(\tau)\) of quote. An ask of amount \(a\) escrows
+\(a\) of base, and a bid of amount \(a\) at tick \(\tau\) escrows
+\(a\,p(\tau)\) of quote, rounded up to the quote unit.
+
+Besides one configuration word per market, the contract keeps only three kinds of state, so its storage remains
+small and the work of every call minimal:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{positions}, one record per single order
+\item
+  \textbf{batch slots}, up to four orders, each a bid or an ask, kept
+  together in one slot (Section~\ref{sec:4.1})
+\item
+  \textbf{accounts}, the balances a trader holds in the book, funded by
+  deposit and emptied by withdrawal, from which escrow is debited and to
+  which proceeds are credited; a trader may also escrow from, and
+  receive to, its wallet directly.
+\end{itemize}
+
+Five order operations act on the above three states:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{place} debits the maker's account and writes the order
+\item
+  \textbf{cancel} refunds the open escrow
+\item
+  \textbf{modify} rewrites the order in place
+\item
+  \textbf{claim} credits the proceeds and the maker's rebate
+\item
+  \textbf{take} fills orders the taker names.
+\end{itemize}
+
+Every transition emits an event, and the OLO Book at any point is a
+function of the log: the live orders with owner, side, tick, open amount
+and the log position of the event that placed them, sorted by price and
+then by that position (Figure~\ref{fig:1}). Anyone can reconstruct it.
+
+\begin{figure*}[t]
+\centering
+\input{figures/olo-figure-1.tikz}
+\caption{The complete state transitions of a take transaction matching against
+the OLO maker orders.}
+\label{fig:1}
+\end{figure*}
+
+\hypertarget{sec:3.2}{%
+\subsection{Open Matching and the Non-bias Fill Rule}\label{sec:3.2}}
+
+\textbf{Non-bias Fill Rule:} A take carries a list of entries, each an
+order and the tick the taker saw for it. A buyer fills an order at the
+order's own tick only if that tick is at or below the tick named, and
+skips it otherwise; a seller mirrors the rule. A taker states its size
+as an amount to buy or a budget to spend; the fill rule is the same.
+Because the taker names the price with the order, a maker, including
+each individual order in a batch, cannot move a picked order to a worse
+price before the fill: the changed order fails the bound and is skipped.
+Neither makers nor takers are biased within the same block.
+
+\textbf{Open Matching:} Quoting, sorting and ranking are the taker's
+computation, and the whole fee is held in the book until settlement.
+Because the list is an input, matching is programmable: a router, a
+solver, an aggregator or a hook can build it by any policy, price-time,
+pro-rata, a schedule over several blocks, a split across venues, or the
+matching of crossed orders to uncross the book, as long as every entry
+satisfies the price bound; the contract enforces the invariants, and the
+policy lives in code that anyone can write, read and replace. OLO bounds
+every fill, and keeps its state and its process to the minimum, an
+order, a balance and a price check, which is what keeps the contract
+small, inexpensive and primitive to be executed.
+
+\hypertarget{sec:3.3}{%
+\subsection{Optimal Matching Incentivized by Economic
+Interests}\label{sec:3.3}}
+
+Matching is open, so two questions arise: why a taker would match at the
+best price, and what fairness means when the ranking is the taker's own
+computation. Fairness here means one rule for every participant,
+checkable in the log: no order type, hold time or routing reserved for
+some participants, which a participant in an operator-run book cannot
+verify from outside (Section~\ref{sec:2.2}). The best price follows from
+the taker's own cost minimisation. For a buy of an amount \(q\) against
+asks \(o_1 \prec o_2 \prec \cdots\) sorted by tick \(\tau\) with open
+amounts \(a\), let \(k\) be the largest index with
+\(S_k = a_1 + \cdots + a_k \le q\). The quote \(C(q)\) that a take built
+from the price-sorted walk pays is bounded by the walk's cost as
+follows,
+\begin{equation}
+C(q) \;\le\; C^{\ast}(q) = \sum_{i \le k} a_i\, p(\tau_i) + (q - S_k)\, p(\tau_{k+1})
+\end{equation}
+with \(p(\tau)\) the price of tick \(\tau\). \(C^{\ast}(q)\) is the cost
+of the walk on the view; the quote paid equals it when every named order
+still rests at the tick the taker saw, and falls below it, with a better
+price, when a maker has moved a named order to a better tick.
+
+\textbf{Proposition 1 (optimality).} \(C^{\ast}(q)\) is the least cost
+of any fill vector of amount \(q\): moving one unit from a cheaper order
+\(i\) to a dearer order \(j\) raises the cost by
+\(p(\tau_j) - p(\tau_i) > 0\), so the taker pays for every tick it
+skips, and equal ticks cost the same (\hyperref[app:A]{Appendix~A}). It
+is in the best economic interest of the taker, or whoever computes the
+matching list, to reach \(C^{\ast}(q)\). Where the orders of a pair rest
+under different fees, in several markets or in several versions of one
+(\hyperref[app:A]{Appendix~A}), the same argument ranks them all by
+price with the fee included.
+
+\textbf{Proposition 2 (price safety).} Assuming the above proposition,
+for every executed fill of a buyer the order's tick is at or below the
+tick the taker named, so the quote paid is at most the sum over fills of
+the amount times the price of the named tick, plus the fee, whatever the
+list; a stale list changes which orders are skipped and so costs only
+gas (\hyperref[app:A]{Appendix~A}). Together they establish \textbf{R4}
+and align the taker's \textbf{price safety} with the taker's own
+interest: the canonical list, the price-sorted walk over the current
+view, is both the cheapest list in quote and the base of the optimal
+list that the official SDK builds and the router executes (Theorem 1,
+Section~\ref{sec:4.2}).
+
+\textbf{Theorem 1 (equivalence under the canonical list).} If every
+taker submits the canonical list for the view of the previous block,
+ordered by price and then by log position, and no placement, cancel,
+modify or competing take changes, between the view and inclusion, the
+orders that the walk of the take's size would touch, then each take
+executes exactly the price-sorted walk, and the sequence of fills equals
+that of a classical price-time matching engine \cite{r13,r14} fed the
+same stream of messages (\hyperref[app:A]{Appendix~A}). Two lists
+matter. The canonical list is the price-time walk of a classical book,
+and a take built from it fills as that book would if it lands before any
+named order changes. The optimal list is the one that costs the taker
+least all in, quote plus gas: it follows the canonical list and leaves
+out only the dust orders whose fill would cost more gas than it saves.
+Anyone may build either list, or any other that satisfies the price
+bound; the official SDK builds the optimal list and the router executes it (Section~\ref{sec:4.2}). And if a named order changes to a worse tick or
+shrinks before inclusion, the take skips it or fills what is left
+(Proposition 2).
+
+\hypertarget{sec:3.4}{%
+\subsection{Liquidity Provisioning on Execution Only}\label{sec:3.4}}
+
+Liquidity provisioning is only effective and rewarded on trade
+execution. This ensures maximum capital efficiency. For an order whose
+filled quote amount is \(X\), settlement computes the fee
+\(f = \lfloor X\varphi \rfloor\), with \(\varphi\) the taker fee of the
+market version the order was placed in, and credits the maker the rebate
+\begin{gather}
+R = \lfloor \rho f \rfloor \\
+f = \lfloor X\varphi \rfloor
+\end{gather}
+with \(\rho\) the maker's share of the fee; the protocol takes the rest,
+into the protocol pot (\hyperref[app:A.3]{Appendix~A.3}). The rebate
+depends on the maker's own executed amount and on nothing else: capital
+that is never filled earns nothing and dilutes nobody, unlike a pool's
+pro-rata fee, and under free entry it is competed back to the taker as a
+tighter quote, net of adverse selection \cite{r11,r12} and gas.
+
+\hypertarget{sec:3.5}{%
+\subsection{Safety properties}\label{sec:3.5}}
+
+On chain the fill rule is code, no operator stands between the orders,
+every fill is checked against the tick the taker named, and the assets
+sit in escrow, so the undisclosed ranking, the hidden rejection, the
+self-routing and the custody risk that Section~\ref{sec:2.2} leaves to
+trust cannot arise.
+
+The named tick also protects the taker against the maker: because the
+taker names each order together with the price it saw, a maker cannot
+move a picked order to a worse price between the taker's view and the
+fill; a changed order fails the bound and is skipped, so the taker never
+pays more than it named (Proposition 2). The protection is built into
+the primitive, and it rules out inside a take the sandwich that a
+whole-trade bound permits on a pool \cite{r23}. The same holds against the owner (\hyperref[app:A]{Appendix~A}): a take names the market version
+whose orders it fills, so the fee it pays is the fee it saw, and a fee
+change cannot reach a take already sent.
+
+A maker can pull or move an order, alone or in a batch slot, before a
+take lands; the cancel is a public transaction, ordered by the chain
+under the same rules as the take, and the take skips that order alone
+(Proposition 2).
+
+\hypertarget{sec:3.6}{%
+\subsection{Satisfaction of the requirements}\label{sec:3.6}}
+
+\begin{table*}[t]
+\centering
+\small
+\caption{How OLO meets the six requirements of Section~\ref{sec:1}.}
+\label{tab:2}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Requirement} & \textbf{How OLO meets it} \\
+\midrule
+R1 Non-custodial & Escrow in the contract; a fill cannot fail for lack of assets; the owner (\hyperref[app:A]{Appendix~A}) cannot move them \\
+R2 Permissionless & Listing, placing, cancelling, modifying, taking and claiming need no permission. And anyone can list another market with different configurations. \\
+R3 Exact price & Ticks on one grid and amounts in base; a fill executes at the order's
+own tick \\
+R4 Price safety & The fill rule checks the taker's named tick on every entry, a single
+order or an order in a batch slot (Proposition 2) \\
+R5 Verifiable & Every transition is an event; the book is a function of the log, and
+anyone can rebuild it; all state is on chain and can be queried. \\
+R6 Sublinear cost & A batch slot of four orders costs a fraction of four single placements
+(Section~\ref{sec:4.1}); a single placement writes only the order record
+and the account record; a take pays per order named
+(Section~\ref{sec:5.3}) \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+
+\hypertarget{sec:4}{%
+\section{Implementation, the OLO Book}\label{sec:4}}
+
+The OLO Book is the reference implementation of the protocol design
+concept on the EVM. Amounts are base units, each order stored to its own
+precision, and every market prices on the one grid of
+Section~\ref{sec:3.1}, so a take fills any amount, sized in base or in
+quote, and a market needs no relisting as its price moves. Three design
+decisions keep it at the least gas a limit order book can pay; each is
+stated below with one measured figure (the build and the test market are
+in \hyperref[app:B]{Appendix~B}, the cost model and the bound in
+Section~\ref{sec:5.3}, the full tables in the companion article
+\cite{r36}).
+
+\hypertarget{sec:4.1}{%
+\subsection{Batch slots}\label{sec:4.1}}
+
+A batch slot holds up to four orders, each a bid or an ask, in two
+storage words, one the takes fill from and one, written only by the
+maker and only when a settlement changes it, that carries its
+settlements; the maker posts, revises or withdraws the slot in one
+operation, and a change to one order leaves the others untouched. A
+four-order post into a used slot costs 45,268 gas, about 11,300 an order
+against 37,040 for a single placement: R6 in practice, and the cheaper
+the requote, the shorter the interval between quotes and the smaller the
+stale-quote loss of Section~\ref{sec:2.1}. A maker quoting both sides
+requotes two bids and two asks in one call for 48,202 gas, against 83,647 for a call a side, with no moment at which one side is new and
+the other stale. Orders in a slot share the log position of the post and
+are ordered by their index, so the canonical list of
+Section~\ref{sec:3.3} extends inside a slot.
+
+\hypertarget{sec:4.2}{%
+\subsection{Open matching}\label{sec:4.2}}
+
+Because the taker supplies the list and the contract checks only the
+price of each entry, the contract keeps three records, positions, batch
+slots and accounts, and a call reads a record, checks a price, moves a
+balance and writes one record; the level, the index, the quote and the
+queue live in the taker's computation, paid for in its own transaction
+data, a few bytes per order named \cite{r18,r19}. The official SDK builds the optimal list of Section~\ref{sec:3.3} and the router executes it; any other policy
+runs on the same primitive. A take of 20 orders on 20 levels costs
+91,111 gas as five slots, 0.75 of the least a level book could pay for
+the same fills.
+
+\hypertarget{sec:4.3}{%
+\subsection{Storage reuse}\label{sec:4.3}}
+
+A storage word, once written, is never reset to zero: a cancelled order
+keeps a marker, so the next order rewrites the word for 5,000 gas
+instead of 22,100, and a placement into a reused position costs 37,040
+gas instead of 54,140. On the same principle a take reads no market
+record, the fee is split at settlement rather than at the take, and a
+modification rewrites the order in place. None of this is specific to
+the EVM: each measure removes a state write or a cold read, which every
+metered runtime charges for under some name (Section~\ref{sec:8}).
+
+\hypertarget{sec:5}{%
+\section{OLO Book Evaluation}\label{sec:5}}
+
+The claim is that an open on-chain limit order book executes better than
+a curve, demonstrates what an operator-run book can only assert, and
+costs no more than an on-chain level book must for a single operation
+and a fraction of it for ladders and batch takes; one comparison per
+family follows, on one market and one set of measurements.
+
+\hypertarget{sec:5.1}{%
+\subsection{Comparison with automated market makers}\label{sec:5.1}}
+
+A constant-product pool holds \(x\) units of the base asset and \(y\) of
+the quote and keeps \(xy\) fixed, so it quotes a spot price
+\(p_0 = y/x\), and a buyer of \(\Delta x\) base pays an average price
+and leaves a marginal price of
+\begin{gather}
+\bar p = p_0 \frac{x}{x - \Delta x} \\
+p_{\text{after}} = p_0 \left(\frac{x}{x - \Delta x}\right)^2
+\end{gather}
+
+A trade worth 1\% of the pool pays about 2\% above spot on average
+(\(2\Delta y/K\), with \(K = 2y\) the pool's value in quote) and moves
+the price about 4\%. On an OLO market the same trade fills flat at the
+ticks the taker names, known before the trade is sent (Proposition 2),
+so the same spend buys more: a quote amount \(Y\) buys \(xY/(y + Y)\)
+base from the pool and \(Y/p_a\) from an ask resting at \(p_a\). Against
+a pool of 1,000 ETH and 2,000,000 USDC, 10 ETH cost 20,202 USDC, 1.01\%
+above spot; against, on OLO Book, an ask of at least 10.09 ETH resting
+at 2,002 they cost 20,020 USDC. The user saves 182 USDC, or 0.9\%, before either venue's fee.
+
+\hypertarget{sec:5.2}{%
+\subsection{Comparison with operator-run order books}\label{sec:5.2}}
+
+The argument is by construction. Three asks rest in the book, placed in
+the order \(o_1\), \(o_2\), \(o_3\):
+
+\begin{table}[H]
+\centering
+\small
+\caption{Three resting asks and the fills of a buy of 10 ETH.}
+\label{tab:3}
+\begin{tabular}{lrrlr}
+\toprule
+\textbf{Order} & \textbf{\shortstack[r]{Amount\\(ETH)}} & \textbf{\shortstack[r]{Price\\(USDC)}} & \textbf{Placed} & \textbf{\shortstack[r]{Filled by\\a buy of 10}} \\
+\midrule
+\(o_1\) & 5 & 2,001 & first & 5 \\
+\(o_2\) & 3 & 2,001 & second & 3 \\
+\(o_3\) & 4 & 2,002 & third & 2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+The canonical list \((o_1, o_2, o_3)\) costs 20,012 USDC; filling
+\(o_3\) first costs 20,014, exactly \(p(\tau_3) - p(\tau_1)\) more per
+unit moved (Proposition 1); a stale list, \(o_1\) cancelled after the
+view, fills \(o_2\) and \(o_3\) at their own prices for 7 of the 10 ETH
+and loses only gas. Every step is in the log: the placements with their
+positions, the cancel, the take with its fills and ticks. An
+operator-run book can show the same fills but not that \(o_1\) preceded
+\(o_2\), that no fourth order was hidden, or why a fill was rejected; on
+OLO the ranking is the taker's own list, the fill rule is code and the
+assets never leave escrow, so what Section~\ref{sec:2.2} leaves to trust
+is a fact in the log.
+
+\hypertarget{sec:5.3}{%
+\subsection{Comparison with on-chain level books}\label{sec:5.3}}
+
+Every level and index record of a sorted book is a state write that the
+taker's list makes unnecessary, and the EVM's public cost schedule makes
+the saving exact: with \(G_{\mathrm{int}} = 21{,}000\),
+\(s_0 = 22{,}100\) for a word written from empty, \(s_1 = 5{,}000\) for
+a rewrite and \(r = 2{,}100\) for a cold read in the Cancun schedule
+\cite{r1,r16,r17,r18}, a transaction costs
+\begin{equation}
+G = G_{\mathrm{int}} + G_{\mathrm{data}} + G_{\mathrm{exec}} + s_0\,|W_0| + s_1\,|W_1| + r\,|R|
+\end{equation}
+
+A level book writes the order, level and account words on every
+placement, and an index word for a new level, so the least it can pay is
+\begin{gather}
+G^{\ast}_{\mathrm{place,\,join}} = G_{\mathrm{int}} + s_0 + 2 s_1 = 53{,}100 \\
+G^{\ast}_{\mathrm{place,\,new}} = G_{\mathrm{int}} + 2 s_0 + 2 s_1 = 75{,}200
+\end{gather}
+
+A cancellation rewrites three words, 36,000, or five when it unlinks a
+doubly linked queue, 46,000; a recycled word costs \(s_1\) in place of
+\(s_0\); a take over \(\ell\) levels costs at least
+\(G_{\mathrm{int}} + \ell\, s_1\). The reference implementation writes
+two words, the order and the account. A placement also reads one market
+word, the market's current version. The table sets its measured gas
+against that least, frame gas, or receipt gas with the bound scaled by
+\(4/5\) for the capped refund \cite{r17} in the row so marked; a ratio
+below 1 means no book of the class can be cheaper:
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Measured gas of the reference implementation against the least a sorted
+level book can pay.}
+\label{tab:4}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{3.1cm}>{\raggedleft\arraybackslash}p{3.1cm}>{\raggedleft\arraybackslash}p{1.1cm}}
+\toprule
+\textbf{Operation} & \textbf{Sorted level book, least possible (gas)} & \textbf{Reference implementation, measured (gas)} & \textbf{Ratio} \\
+\midrule
+Place at an existing level, recycled word & 36,000 & 37,040 & 1.03 \\
+Place at a new level, empty word & 75,200 & 54,140 & 0.72 \\
+Place at a new level, recycled word & 58,100 & 37,040 & 0.64 \\
+Cancel, tombstone left in the queue & 36,000 & 34,301 & 0.95 \\
+Cancel, unlinking from a doubly linked queue & 46,000 & 34,301 & 0.75 \\
+Post four orders on four new levels, empty words & 222,800 & 82,268 & \textbf{0.37} \\
+Replace a four-order slot, each order up one tick (receipt) & 70,480 & 41,699 & \textbf{0.59} \\
+Take 20 orders on 20 levels, five slots & 121,000 & 91,111 & \textbf{0.75} \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+
+Parity, 0.95 to 1.03, where a level book only rewrites its words, the
+placement above 1 by its one cold read of the market word; 0.64 to 0.72
+wherever a level or index word must be created; 0.37 to 0.75 for ladders
+and batch takes, because four orders cost two words, while four single
+placements at new levels, \(4 \times 75{,}200\), leave the level book's
+own four-order bound of 222,800 (an index word for each new level, the
+four levels' index entries assumed to fall in separate index words) at
+0.74, the R6 gap of Section~\ref{sec:2.3}. The bound counts only the
+words no sorted book can avoid, so a deployed book of this class pays at
+least its column indicates, and one with a richer index, a bitmap or a
+segment tree \cite{r35}, pays more.
+
+\hypertarget{sec:6}{%
+\section{Limit Order Primitive for Agentic Finance}\label{sec:6}}
+
+An agent that trades for an owner works best with two things: order
+types whose exact state it can verify for itself, and an authority
+framework that lets the owner bound its actions while keeping custody.
+The OLO primitive supplies the first: every limit order is defined by a
+tick and an amount, every take fills only the orders it names, each
+within the price named for it, and the OLO Book is built from verifiable
+on-chain events (R3 to R5). OLO Book adds supporting components that
+supply the second, so that an agent can run a strategy or trade on chain
+without the owner's private key being handed over, and with all the
+assets in the owner's custody throughout (Figure~\ref{fig:2}).
+
+\begin{figure*}[t]
+\centering
+\input{figures/olo-figure-2.tikz}
+\caption{An agent trading through a delegated account: the owner sets the bounds,
+the agent sends its own operations or operates through a hosted
+strategy, and assets move only between the owner's wallet and the book.}
+\label{fig:2}
+\end{figure*}
+
+\hypertarget{sec:6.1}{%
+\subsection{Owner bounds authorities}\label{sec:6.1}}
+
+An owner gives an agent a key of its own and a set of bounds: which
+actions, on which markets, up to what amount and for how long. Inside
+them the agent trades with no confirmation from the owner. The amount bound caps what the agent pulls from the wallet; it can also trade what the account already holds in the book. Withdrawal
+and custody stay with the owner, who can pause or revoke the agent at
+any moment. The primitive bounds the price of every fill (Proposition
+2), making it the optimal venue for agentic finance. The agent names that price itself, so a trading permission carries custody risk, which the owner limits by scope, caps, expiry, pause and revoke.
+
+\hypertarget{sec:6.2}{%
+\subsection{On chain strategy}\label{sec:6.2}}
+
+An agent may act in two ways. It sends its own orders, or it can also
+operate through a hosted strategy, whose rule lives on chain as public
+code and keeps running with the agent away. The flip strategy, which
+quotes the opposite side whenever an order fills, is the first: anyone may trigger a flip, and a taker's router swap flips pending fills just before it takes them. Other strategies, such as a TWAP, would plug in the same way, as modules of the delegated account. Every strategy is
+a composition of the five order operations, so the primitive carries
+them all.
+
+\hypertarget{sec:7}{%
+\section{Conclusion}\label{sec:7}}
+
+\textbf{OLO's open matching yields price priority by economic incentive,
+as in a central limit order book (CLOB).} A buy of an amount \(q\)
+filled by a vector \(x\), with \(0 \le x_i \le a_i\) and
+\(\sum x_i = q\), costs \(C(x) = \sum x_i\, p(\tau_i)\). If \(x\) fills
+a unit at tick \(\tau_j\) while a lower tick \(\tau_i\) still has room,
+moving that unit saves \(p(\tau_j) - p(\tau_i) > 0\), so the
+price-sorted walk \(x^{\ast}\) is optimal, and every list that fills a
+dearer tick while a cheaper one still has room costs its taker
+\(C(x) - C(x^{\ast}) > 0\) (Proposition 1).
+
+\textbf{OLO's minimal contract places the book on chain, and on-chain
+placement settles the question of trust.} The contract holds an order, a
+balance and a price check. In the reference implementation a single
+order is at parity with the leanest level book, and ladders and batch
+takes cost 0.37 to 0.75 of it (Section~\ref{sec:5.3}). The fill rule is
+code and never fills a buyer above the tick it named (Proposition 2);
+custody is escrow that the owner (\hyperref[app:A]{Appendix~A}) cannot move. The contract keeps all its state
+on chain, and anyone can rebuild the book from the log (Proposition 5).
+
+\textbf{As a limit order book, OLO executes better than alternative
+on-chain venues.} For a trade of a given size a constant-product pool
+charges a premium that grows with the size, with every unit at a worse
+price than the one before; a resting order fills the same size at its
+own tick, known before the trade is sent, so the same spend buys more
+(Section~\ref{sec:5.1}).
+
+\textbf{OLO gives agentic finance an optimal venue to run that is
+verifiable with an authority that the owner can bound.} An agent places
+limit orders, builds the book from the on-chain events and acts on its
+strategy's outcomes. A delegated account lets its owner bound what the
+agent may do by action, market, amount and time, while withdrawal and
+custody remain under the owner's control, within the trading rights the owner grants (Section~\ref{sec:6}).
+
+\hypertarget{sec:8}{%
+\section{Limitations and future work}\label{sec:8}}
+
+\begin{itemize}
+\tightlist
+\item
+  Takers need on-chain data to compute the OLO Book and submit takes
+  against the state they derive from it; the book can be crossed until
+  it is arbitraged, which currently a free flash credit (an amount added
+  to the caller's account for one callback and taken back before the
+  call returns, \hyperref[app:A.3]{Appendix~A.3}) on the caller's
+  account lets anyone do without capital of their own.
+\item
+  Every gas figure is from the project's own test market and is compared
+  with an analytic bound, not with a deployed book or an AMM swap.
+\item
+  A take is bounded by the per-transaction gas cap of
+  \(2^{24} = 16{,}777{,}216\) gas \cite{r20}, which limits how many
+  orders one take can name.
+\item
+  Sherlock has audited the contracts: its final report, of 7 December 2026, lists no high or medium issue and two low or informational issues, both resolved, and its final commit is the one measured in \hyperref[app:B]{Appendix~B} \cite{r37}.
+\item
+  Fee-on-transfer tokens are refused and rebasing tokens are unsupported. A token that can pause or blacklist, such as USDT or USDC, can freeze every balance and order of it in the contract.
+\end{itemize}
+
+\textbf{Future work.} Three lines follow from the paper: mechanized
+proofs of the propositions and the theorem; an equilibrium analysis of
+taker strategies on the open book; and the batch operation that extends
+a slot to several ladders in one transition.
+
+Beyond the EVM and beyond spot, three extensions follow from the design.
+A port to a runtime that meters accounts and compute rather than storage
+words and gas: the primitive needs only escrow, a per-fill price check
+and an ordered log, and the same three design decisions apply, a batch
+as one account, matching paid for by the taker, and accounts reused.
+
+An adaptation to derivative contracts, where escrow becomes margin, so
+the price bound and the public log carry over and the settlement rule
+changes. An extension to perpetuals, which adds funding, mark prices and
+liquidation on top of the same book; the matching, the fee attribution
+and the verifiability are unchanged, and the new parts are where the
+remaining work lies.
+
+A time-lapse order type extension/template for agentic finance. More
+algorithm container contract that hosts and execute trading strategies
+openly by providing gas incentives. An extended immutable order type for
+NFTs. The list goes on.

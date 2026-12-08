@@ -1,0 +1,72 @@
+%% OLO Book: cost model and gas measurements. Companion article to the OLO whitepaper, in the ACM proceedings
+%% template (acmart, sigconf format, as the ACM's own sample-sigconf.tex sets it up), as the whitepaper is.
+%% Build: latexmk -pdf main.tex   (pdfLaTeX; acmart and its fonts come with TeX Live / MacTeX and Overleaf)
+%% "nonacm": not an ACM publication, so no ACM copyright block, conference line or ACM Reference Format.
+\documentclass[sigconf,nonacm]{acmart}
+
+%% ---------------------------------------------------------------- packages acmart does not load
+\usepackage{array,tabularx}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,frame=single,framerule=0.4pt,
+        rulecolor=\color{black!35},columns=fullflexible,keepspaces=true,
+        xleftmargin=3pt,xrightmargin=3pt,aboveskip=6pt,belowskip=6pt}
+\usepackage{xurl}
+
+%% characters of the text, set in the paper's math fonts
+\DeclareUnicodeCharacter{2308}{\ensuremath{\lceil}}
+\DeclareUnicodeCharacter{2309}{\ensuremath{\rceil}}
+\DeclareUnicodeCharacter{230A}{\ensuremath{\lfloor}}
+\DeclareUnicodeCharacter{230B}{\ensuremath{\rfloor}}
+\DeclareUnicodeCharacter{2264}{\ensuremath{\le}}
+\DeclareUnicodeCharacter{03B8}{\ensuremath{\theta}}
+\DeclareUnicodeCharacter{03B5}{\ensuremath{\varepsilon}}
+\DeclareUnicodeCharacter{03A6}{\ensuremath{\Phi}}
+\DeclareUnicodeCharacter{03B2}{\ensuremath{\beta}}
+\DeclareUnicodeCharacter{2113}{\ensuremath{\ell}}
+\DeclareUnicodeCharacter{2020}{\ensuremath{^{\dagger}}}
+\DeclareUnicodeCharacter{03C3}{\ensuremath{\sigma}}
+\DeclareUnicodeCharacter{00B7}{\ensuremath{\cdot}}
+\DeclareUnicodeCharacter{00D7}{\ensuremath{\times}}
+\DeclareUnicodeCharacter{2212}{\ensuremath{-}}
+
+\newcommand{\olodateline}{Companion article to the OLO whitepaper, 7 December 2026}
+\newcommand{\ololicence}{© 2026 Limitorder Technology Pte. Ltd. All rights reserved.}
+
+\hypersetup{
+  pdftitle={OLO Book: cost model and gas measurements},
+  pdfauthor={Limit Order Labs},
+  pdfsubject={Companion article to the OLO whitepaper, 7 December 2026},
+}
+
+\begin{document}
+
+%% ---------------------------------------------------------------- title block
+\title{OLO Book: cost model and gas measurements}
+\subtitle{\olodateline}
+
+\author{Limit Order Labs}
+\email{r@limitorder.org}
+
+\renewcommand{\shortauthors}{Limit Order Labs}
+\renewcommand{\shorttitle}{OLO Book: cost model and gas measurements}
+
+\begin{abstract}
+\input{abstract.tex}
+\end{abstract}
+
+\keywords{EVM gas cost, on-chain limit order book, cost model, storage words, batch orders, take cost}
+
+\maketitle
+
+%% the copyright as an unnumbered first-page footnote
+\begingroup\renewcommand\thefootnote{}\footnotetext{\ololicence}\endgroup
+
+%% ---------------------------------------------------------------- body
+\input{body.tex}
+
+%% ---------------------------------------------------------------- references
+%% ACM's reference style; entries in olo-companion.bib (keys c1 to c12 keep the doc's numbering)
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{olo-companion}
+
+\end{document}

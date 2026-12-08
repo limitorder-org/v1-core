@@ -1,0 +1,20 @@
+An on-chain trading primitive should be non-custodial, permissionless,
+exact and safe in price, verifiable from outside, and cheaper per order
+the more orders a maker places. Automated market makers fail the price
+requirements by filling along a curve. Operator-run central limit order
+books (\textbf{CLOBs}) fail custody and verifiability, and on-chain
+order books pay for their sorted state on every operation. We introduce
+the Open Limit Order (\textbf{OLO}) Protocol, an open limit order
+primitive, fully on chain and with minimal state and process. The
+contract enforces custody, settlement and a price bound on every fill,
+and the resulting \textbf{OLO} Book is derived from the public log.
+Matching is open, fair and programmable: the taker names the orders it
+fills in its own economic interest, and because the cheapest list is the
+price-sorted walk, that interest alone enforces the best price, so
+public matching is self-governed. Batches, programmable sorting and
+reused storage keep it cheap: in the reference implementation on the EVM
+a single order costs about the least gas that the leanest level book can
+pay, and ladders and batch takes cost 0.37 to 0.75 of it. Around the
+primitive, delegated accounts and hosted strategies let an autonomous
+agent trade under permissions and limits its owner sets, with no private
+key handed over and the assets in the owner's custody.
